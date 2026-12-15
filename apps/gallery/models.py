@@ -1,1 +1,67 @@
-# Phase 1 skeleton; Photo and Album models will be added in Phase 2 and Phase 3.
+import uuid
+
+from django.conf import settings
+from django.db import models
+
+
+class Photo(models.Model):
+    """Represents an imported photo and its media/AI processing metadata."""
+
+    class AIStatus(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        PROCESSING = "PROCESSING", "Processing"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    class MediaStatus(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        PROCESSING = "PROCESSING", "Processing"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="photos",
+    )
+    original_filename = models.CharField(max_length=512)
+    relative_source_path = models.CharField(max_length=1024, blank=True, default="")
+    file_path = models.CharField(max_length=1024)
+    thumb_300_path = models.CharField(max_length=1024, blank=True, default="")
+    thumb_1080_path = models.CharField(max_length=1024, blank=True, default="")
+    sha256 = models.CharField(max_length=64, unique=True, db_index=True)
+    file_size = models.BigIntegerField(default=0)
+    width = models.PositiveIntegerField(null=True, blank=True)
+    height = models.PositiveIntegerField(null=True, blank=True)
+    taken_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    exif_data = models.JSONField(default=dict, blank=True)
+    is_favorite = models.BooleanField(default=False, db_index=True)
+    has_text = models.BooleanField(default=False, db_index=True)
+    ocr_text = models.TextField(blank=True, default="")
+    media_status = models.CharField(
+        max_length=20,
+        choices=MediaStatus.choices,
+        default=MediaStatus.PENDING,
+        db_index=True,
+    )
+    media_error = models.TextField(blank=True, default="")
+    ai_status = models.CharField(
+        max_length=20,
+        choices=AIStatus.choices,
+        default=AIStatus.PENDING,
+        db_index=True,
+    )
+    ai_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-taken_at", "-created_at"]
+        indexes = [
+            models.Index(fields=["-taken_at", "-created_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.original_filename} ({self.sha256[:8]})"

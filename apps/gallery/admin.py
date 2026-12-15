@@ -1,0 +1,18 @@
+from django.contrib import admin
+
+from apps.gallery.models import Photo
+
+
+@admin.register(Photo)
+class PhotoAdmin(admin.ModelAdmin):
+    list_display = (
+        "original_filename",
+        "sha256",
+        "media_status",
+        "ai_status",
+        "taken_at",
+        "created_at",
+    )
+    list_filter = ("media_status", "ai_status", "is_favorite", "has_text")
+    search_fields = ("original_filename", "relative_source_path", "sha256")
+    readonly_fields = ("id", "sha256", "created_at")

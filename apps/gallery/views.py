@@ -1,12 +1,19 @@
 import logging
+from pathlib import Path
 
 import redis
 from django.conf import settings
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from apps.gallery.models import Photo
+from apps.gallery.serializers import CheckHashesSerializer
+from apps.gallery.services.storage import StorageService, UnsupportedMediaError
+from apps.gallery.tasks import process_uploaded_photo
 
 logger = logging.getLogger(__name__)
 
@@ -76,3 +83,170 @@ class HealthCheckView(APIView):
             else status.HTTP_503_SERVICE_UNAVAILABLE
         )
         return Response(payload, status=http_status)
+
+
+class CheckHashesView(APIView):
+    """Check which SHA-256 hashes already exist in the gallery to skip duplicates."""
+
+    def post(self, request):
+        serializer = CheckHashesSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        hashes = serializer.validated_data["hashes"]
+
+        if not hashes:
+            return Response(
+                {"existing_hashes": [], "missing_hashes": []},
+                status=status.HTTP_200_OK,
+            )
+
+        existing = set(
+            Photo.objects.filter(sha256__in=hashes).values_list("sha256", flat=True)
+        )
+        existing_hashes = [h for h in hashes if h in existing]
+        missing_hashes = [h for h in hashes if h not in existing]
+
+        return Response(
+            {
+                "existing_hashes": existing_hashes,
+                "missing_hashes": missing_hashes,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PhotoUploadView(APIView):
+    """
+    Accept single or multiple uploaded photos, deduplicate by SHA-256,
+    persist originals to disk, and enqueue Celery media processing.
+    """
+
+    parser_classes = (MultiPartParser, FormParser)
+
+    def post(self, request):
+        uploaded_files = request.FILES.getlist("files")
+        if not uploaded_files and "file" in request.FILES:
+            uploaded_files = [request.FILES["file"]]
+
+        if not uploaded_files:
+            return Response(
+                {"detail": "No files were provided under 'files'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        relative_paths = request.data.getlist("relative_paths")
+        storage = StorageService()
+
+        accepted = []
+        skipped = []
+        errors = []
+
+        for index, uploaded_file in enumerate(uploaded_files):
+            rel_source = (
+                relative_paths[index]
+                if index < len(relative_paths)
+                else uploaded_file.name
+            )
+            original_name = Path(uploaded_file.name).name
+
+            try:
+                sha256, file_size, tmp_path, ext = storage.stage_upload_and_hash(
+                    uploaded_file
+                )
+            except UnsupportedMediaError as exc:
+                errors.append(
+                    {
+                        "filename": original_name,
+                        "relative_source_path": rel_source,
+                        "error": str(exc),
+                    }
+                )
+                continue
+            except Exception as exc:
+                logger.exception("Failed staging uploaded file %s", original_name)
+                errors.append(
+                    {
+                        "filename": original_name,
+                        "relative_source_path": rel_source,
+                        "error": f"Upload failed: {exc}",
+                    }
+                )
+                continue
+
+            existing = Photo.objects.filter(sha256=sha256).first()
+            if existing is not None:
+                storage.discard_staged_file(tmp_path)
+                skipped.append(
+                    {
+                        "id": str(existing.id),
+                        "filename": original_name,
+                        "relative_source_path": rel_source,
+                        "sha256": sha256,
+                        "reason": "duplicate",
+                    }
+                )
+                continue
+
+            try:
+                with transaction.atomic():
+                    permanent_rel_path = storage.commit_staged_original(
+                        tmp_path, sha256, ext
+                    )
+                    photo = Photo.objects.create(
+                        original_filename=original_name,
+                        relative_source_path=rel_source,
+                        file_path=permanent_rel_path,
+                        sha256=sha256,
+                        file_size=file_size,
+                        media_status=Photo.MediaStatus.PENDING,
+                        ai_status=Photo.AIStatus.PENDING,
+                    )
+                    photo_id = str(photo.id)
+                    transaction.on_commit(
+                        lambda pid=photo_id: process_uploaded_photo.delay(pid)
+                    )
+                accepted.append(
+                    {
+                        "id": photo_id,
+                        "filename": original_name,
+                        "relative_source_path": rel_source,
+                        "sha256": sha256,
+                        "file_size": file_size,
+                        "status": Photo.MediaStatus.PENDING,
+                    }
+                )
+            except IntegrityError:
+                storage.discard_staged_file(tmp_path)
+                existing = Photo.objects.filter(sha256=sha256).first()
+                skipped.append(
+                    {
+                        "id": str(existing.id) if existing else None,
+                        "filename": original_name,
+                        "relative_source_path": rel_source,
+                        "sha256": sha256,
+                        "reason": "duplicate",
+                    }
+                )
+            except Exception as exc:
+                storage.discard_staged_file(tmp_path)
+                logger.exception("Failed persisting photo %s", original_name)
+                errors.append(
+                    {
+                        "filename": original_name,
+                        "relative_source_path": rel_source,
+                        "error": str(exc),
+                    }
+                )
+
+        response_status = (
+            status.HTTP_202_ACCEPTED
+            if accepted or skipped
+            else status.HTTP_400_BAD_REQUEST
+        )
+        return Response(
+            {
+                "accepted": accepted,
+                "skipped": skipped,
+                "errors": errors,
+            },
+            status=response_status,
+        )

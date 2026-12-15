@@ -63,12 +63,30 @@ services:
       redis:
         condition: service_healthy
 
-  worker_ai:
+  worker_faces:
     build: .
-    container_name: ai_gallery_worker_ai
-    command: celery -A config worker -Q ai_inference --loglevel=info --concurrency=${CELERY_AI_CONCURRENCY:-1}
+    container_name: ai_gallery_worker_faces
+    command: celery -A config worker -Q ai_faces,ai_inference --loglevel=info --concurrency=${CELERY_FACES_CONCURRENCY:-3}
     environment:
-      WORKER_ROLE: ai
+      WORKER_ROLE: faces
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker_ocr:
+    build: .
+    container_name: ai_gallery_worker_ocr
+    command: celery -A config worker -Q ai_ocr --loglevel=info --concurrency=${CELERY_OCR_CONCURRENCY:-2}
+    environment:
+      WORKER_ROLE: ocr
       OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
       OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
     volumes:

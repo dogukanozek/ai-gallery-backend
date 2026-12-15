@@ -52,6 +52,18 @@ class Photo(models.Model):
         db_index=True,
     )
     media_error = models.TextField(blank=True, default="")
+    face_status = models.CharField(
+        max_length=20,
+        choices=AIStatus.choices,
+        default=AIStatus.PENDING,
+        db_index=True,
+    )
+    ocr_status = models.CharField(
+        max_length=20,
+        choices=AIStatus.choices,
+        default=AIStatus.PENDING,
+        db_index=True,
+    )
     ai_status = models.CharField(
         max_length=20,
         choices=AIStatus.choices,

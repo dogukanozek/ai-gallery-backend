@@ -22,7 +22,7 @@ from rest_framework.views import APIView
 from apps.ai_pipeline.clustering import merge_person_clusters
 from apps.ai_pipeline.models import Face, PersonCluster
 from apps.ai_pipeline.registry import get_semantic_embedder
-from apps.ai_pipeline.tasks import run_ai_pipeline_for_photo
+from apps.ai_pipeline.tasks import run_faces_for_photo, run_ocr_for_photo
 from apps.gallery.models import Album, Photo
 from apps.gallery.pagination import (
     AlbumCursorPagination,
@@ -613,14 +613,24 @@ class PhotoReprocessView(APIView):
 
         with transaction.atomic():
             Photo.objects.filter(id__in=target_ids).update(
+                face_status=Photo.AIStatus.PENDING,
+                ocr_status=Photo.AIStatus.PENDING,
                 ai_status=Photo.AIStatus.PENDING,
                 ai_error="",
             )
-            transaction.on_commit(
-                lambda ids=target_ids: [
-                    run_ai_pipeline_for_photo.delay(pid) for pid in ids
-                ]
-            )
+
+            def _enqueue(ids=target_ids):
+                enable_faces = getattr(settings, "AI_ENABLE_FACES", True) or getattr(
+                    settings, "AI_ENABLE_SEMANTIC", False
+                )
+                enable_ocr = getattr(settings, "AI_ENABLE_OCR", True)
+                for pid in ids:
+                    if enable_faces:
+                        run_faces_for_photo.delay(pid)
+                    if enable_ocr:
+                        run_ocr_for_photo.delay(pid)
+
+            transaction.on_commit(_enqueue)
 
         return Response(
             {"queued_count": len(target_ids), "photo_ids": target_ids},

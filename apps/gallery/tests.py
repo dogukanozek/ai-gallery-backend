@@ -394,8 +394,9 @@ class Phase9OptimizationTests(TestCase):
         self.assertEqual(
             routes["gallery.process_uploaded_photo"]["queue"], "ingest_fast"
         )
-        self.assertEqual(routes["ai_pipeline.run_for_photo"]["queue"], "ai_inference")
-        self.assertEqual(routes["ai_pipeline.cluster_faces"]["queue"], "ai_inference")
+        self.assertEqual(routes["ai_pipeline.run_faces_for_photo"]["queue"], "ai_faces")
+        self.assertEqual(routes["ai_pipeline.cluster_faces"]["queue"], "ai_faces")
+        self.assertEqual(routes["ai_pipeline.run_ocr_for_photo"]["queue"], "ai_ocr")
 
     def test_unified_photo_list_combines_semantic_filters_and_cursor_pagination(self):
         from apps.ai_pipeline.interfaces import (

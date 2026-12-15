@@ -107,6 +107,7 @@ THUMB_WEBP_QUALITY = int(os.getenv("THUMB_WEBP_QUALITY", "82"))
 HASH_CHECK_MAX_BATCH = int(os.getenv("HASH_CHECK_MAX_BATCH", "2000"))
 
 # Pluggable AI adapter configuration & resource limits
+AI_CPU_THREADS = int(os.getenv("AI_CPU_THREADS", "2"))
 AI_ENABLE_OCR = os.getenv("AI_ENABLE_OCR", "True").lower() in ("1", "true", "yes")
 AI_ENABLE_FACES = os.getenv("AI_ENABLE_FACES", "True").lower() in ("1", "true", "yes")
 AI_ENABLE_SEMANTIC = os.getenv("AI_ENABLE_SEMANTIC", "False").lower() in (
@@ -114,6 +115,7 @@ AI_ENABLE_SEMANTIC = os.getenv("AI_ENABLE_SEMANTIC", "False").lower() in (
     "true",
     "yes",
 )
+OCR_DET_LIMIT_SIDE_LEN = int(os.getenv("OCR_DET_LIMIT_SIDE_LEN", "640"))
 
 AI_FACE_ADAPTER = os.getenv(
     "AI_FACE_ADAPTER",
@@ -170,12 +172,16 @@ CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_QUEUES = (
     Queue("ingest_fast"),
+    Queue("ai_faces"),
+    Queue("ai_ocr"),
     Queue("ai_inference"),
     Queue("celery"),
 )
 CELERY_TASK_DEFAULT_QUEUE = "ingest_fast"
 CELERY_TASK_ROUTES = {
     "gallery.process_uploaded_photo": {"queue": "ingest_fast"},
+    "ai_pipeline.run_faces_for_photo": {"queue": "ai_faces"},
+    "ai_pipeline.cluster_faces": {"queue": "ai_faces"},
+    "ai_pipeline.run_ocr_for_photo": {"queue": "ai_ocr"},
     "ai_pipeline.run_for_photo": {"queue": "ai_inference"},
-    "ai_pipeline.cluster_faces": {"queue": "ai_inference"},
 }

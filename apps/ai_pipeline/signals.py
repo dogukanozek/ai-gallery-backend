@@ -7,11 +7,12 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 
-def warm_ai_models() -> list[str]:
+def warm_ai_models(role: str | None = None) -> list[str]:
     """
     Pre-load enabled pluggable AI adapters into process-level singletons
-    so inference tasks never reload models from disk per task.
+    matching the worker's role ('faces', 'ocr', or 'ai').
     """
+    target_role = role or os.getenv("WORKER_ROLE", "")
     warmed: list[str] = []
     from apps.ai_pipeline.registry import (
         get_face_analyzer,
@@ -19,19 +20,19 @@ def warm_ai_models() -> list[str]:
         get_semantic_embedder,
     )
 
-    if getattr(settings, "AI_ENABLE_OCR", True):
+    if target_role in ("ocr", "ai") and getattr(settings, "AI_ENABLE_OCR", True):
         ocr = get_ocr_analyzer()
         if hasattr(ocr, "_get_engine"):
             ocr._get_engine()
         warmed.append("ocr")
 
-    if getattr(settings, "AI_ENABLE_FACES", True):
+    if target_role in ("faces", "ai") and getattr(settings, "AI_ENABLE_FACES", True):
         face = get_face_analyzer()
         if hasattr(face, "_get_app"):
             face._get_app()
         warmed.append("face")
 
-    if getattr(settings, "AI_ENABLE_SEMANTIC", False):
+    if target_role in ("faces", "ai") and getattr(settings, "AI_ENABLE_SEMANTIC", False):
         embedder = get_semantic_embedder()
         if hasattr(embedder, "_get_vision"):
             embedder._get_vision()
@@ -44,12 +45,13 @@ def warm_ai_models() -> list[str]:
 
 @worker_process_init.connect
 def on_worker_process_init(**kwargs) -> None:
-    """Warm AI models once when an ai_inference worker process boots."""
-    if os.getenv("WORKER_ROLE") != "ai":
+    """Warm AI models once when a faces/ocr/ai worker process boots."""
+    role = os.getenv("WORKER_ROLE", "")
+    if role not in ("faces", "ocr", "ai"):
         return
     try:
-        warmed = warm_ai_models()
-        logger.info("Pre-warmed AI models on worker_process_init: %s", warmed)
+        warmed = warm_ai_models(role=role)
+        logger.info("Pre-warmed AI models (%s) on worker_process_init: %s", role, warmed)
     except Exception as exc:
         logger.warning("AI model pre-warming failed (will retry lazily): %s", exc)
 

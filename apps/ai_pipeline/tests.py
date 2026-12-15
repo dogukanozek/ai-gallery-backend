@@ -138,12 +138,18 @@ class AIPipelineTests(TestCase):
     def test_media_task_triggers_ai_pipeline_task(self):
         photo = self._make_photo()
         with (
-            override_settings(STORAGE_ROOT=Path(self.temp_dir.name)),
-            patch("apps.gallery.tasks.run_ai_pipeline_for_photo.delay") as mock_ai_delay,
+            override_settings(
+                STORAGE_ROOT=Path(self.temp_dir.name),
+                AI_ENABLE_FACES=True,
+                AI_ENABLE_OCR=True,
+            ),
+            patch("apps.gallery.tasks.run_faces_for_photo.delay") as mock_faces_delay,
+            patch("apps.gallery.tasks.run_ocr_for_photo.delay") as mock_ocr_delay,
         ):
             process_uploaded_photo(str(photo.id))
 
-        mock_ai_delay.assert_called_once_with(str(photo.id))
+        mock_faces_delay.assert_called_once_with(str(photo.id))
+        mock_ocr_delay.assert_called_once_with(str(photo.id))
 
     def test_reprocess_endpoint_and_ai_status_filter(self):
         failed = self._make_photo(ai_status=Photo.AIStatus.FAILED, ai_error="timeout")
@@ -154,7 +160,11 @@ class AIPipelineTests(TestCase):
         self.assertEqual(len(filter_resp.json()["results"]), 1)
         self.assertEqual(filter_resp.json()["results"][0]["id"], str(failed.id))
 
-        with patch("apps.gallery.views.run_ai_pipeline_for_photo.delay") as mock_delay:
+        with (
+            override_settings(AI_ENABLE_FACES=True, AI_ENABLE_OCR=True),
+            patch("apps.gallery.views.run_faces_for_photo.delay") as mock_faces_delay,
+            patch("apps.gallery.views.run_ocr_for_photo.delay") as mock_ocr_delay,
+        ):
             with self.captureOnCommitCallbacks(execute=True):
                 reprocess_resp = self.client.post(
                     "/api/gallery/photos/reprocess/",
@@ -164,7 +174,8 @@ class AIPipelineTests(TestCase):
 
         self.assertEqual(reprocess_resp.status_code, status.HTTP_202_ACCEPTED)
         self.assertEqual(reprocess_resp.json()["queued_count"], 1)
-        mock_delay.assert_called_once_with(str(failed.id))
+        mock_faces_delay.assert_called_once_with(str(failed.id))
+        mock_ocr_delay.assert_called_once_with(str(failed.id))
 
         failed.refresh_from_db()
         completed.refresh_from_db()

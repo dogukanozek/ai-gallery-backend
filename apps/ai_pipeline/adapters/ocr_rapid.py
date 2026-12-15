@@ -21,7 +21,13 @@ class RapidOCRAnalyzer(BaseOCRAnalyzer):
         if self._engine is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._engine = RapidOCR(rec_batch_num=16)
+            self._engine = RapidOCR(
+                intra_op_num_threads=int(getattr(settings, "AI_CPU_THREADS", 2)),
+                inter_op_num_threads=1,
+                det_limit_side_len=int(getattr(settings, "OCR_DET_LIMIT_SIDE_LEN", 640)),
+                det_limit_type="max",
+                rec_batch_num=6,
+            )
         return self._engine
 
     def extract_text(self, image_path: Path) -> OCRResult:

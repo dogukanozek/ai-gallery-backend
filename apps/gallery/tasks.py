@@ -1,8 +1,9 @@
 import logging
 
 from celery import shared_task
+from django.conf import settings
 
-from apps.ai_pipeline.tasks import run_ai_pipeline_for_photo
+from apps.ai_pipeline.tasks import run_faces_for_photo, run_ocr_for_photo
 from apps.gallery.models import Photo
 from apps.gallery.services.media import process_photo_media
 
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 def process_uploaded_photo(self, photo_id: str) -> dict:
     """
     Background Celery task to extract EXIF metadata and generate 300px/1080px
-    WebP thumbnails for an uploaded photo, then trigger the AI pipeline.
+    WebP thumbnails via pyvips, then dispatch isolated Face and OCR tasks in parallel.
     """
     Photo.objects.filter(id=photo_id).update(
         media_status=Photo.MediaStatus.PROCESSING,
@@ -32,5 +33,11 @@ def process_uploaded_photo(self, photo_id: str) -> dict:
         )
         raise
 
-    run_ai_pipeline_for_photo.delay(photo_id)
+    if getattr(settings, "AI_ENABLE_FACES", True) or getattr(
+        settings, "AI_ENABLE_SEMANTIC", False
+    ):
+        run_faces_for_photo.delay(photo_id)
+    if getattr(settings, "AI_ENABLE_OCR", True):
+        run_ocr_for_photo.delay(photo_id)
+
     return result

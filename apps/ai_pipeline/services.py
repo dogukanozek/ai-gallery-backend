@@ -22,18 +22,35 @@ def _resolve_analysis_image_path(photo: Photo, storage: StorageService):
     return storage.resolve_path(photo.file_path)
 
 
-def process_photo_ai(
+def _sync_aggregate_ai_status(photo: Photo) -> None:
+    """Compute overall ai_status from face_status and ocr_status."""
+    face_done = (
+        photo.face_status == Photo.AIStatus.COMPLETED
+        or not getattr(settings, "AI_ENABLE_FACES", True)
+    )
+    ocr_done = (
+        photo.ocr_status == Photo.AIStatus.COMPLETED
+        or not getattr(settings, "AI_ENABLE_OCR", True)
+    )
+    if (
+        photo.face_status == Photo.AIStatus.FAILED
+        or photo.ocr_status == Photo.AIStatus.FAILED
+    ):
+        photo.ai_status = Photo.AIStatus.FAILED
+    elif face_done and ocr_done:
+        photo.ai_status = Photo.AIStatus.COMPLETED
+    else:
+        photo.ai_status = Photo.AIStatus.PROCESSING
+
+
+def process_photo_ocr(
     photo_id: str,
     storage: StorageService | None = None,
 ) -> dict[str, Any]:
-    """
-    Execute the pluggable AI pipeline (OCR, face detection, semantic embedding)
-    for a single Photo using registered abstract interfaces.
-    """
+    """Run only the OCR stage for a Photo."""
     storage = storage or StorageService()
     photo = Photo.objects.get(id=photo_id)
     image_path = _resolve_analysis_image_path(photo, storage)
-
     if not image_path.exists():
         raise FileNotFoundError(f"Source image not found for photo {photo_id}")
 
@@ -42,6 +59,43 @@ def process_photo_ai(
         if getattr(settings, "AI_ENABLE_OCR", True)
         else None
     )
+
+    with transaction.atomic():
+        locked = Photo.objects.select_for_update().get(id=photo_id)
+        if ocr_result is not None:
+            locked.has_text = bool(ocr_result.has_text)
+            locked.ocr_text = ocr_result.text or ""
+        locked.ocr_status = Photo.AIStatus.COMPLETED
+        _sync_aggregate_ai_status(locked)
+        if locked.ai_status == Photo.AIStatus.COMPLETED:
+            locked.ai_error = ""
+        locked.save(
+            update_fields=[
+                "has_text",
+                "ocr_text",
+                "ocr_status",
+                "ai_status",
+                "ai_error",
+            ]
+        )
+
+    return {
+        "photo_id": str(photo.id),
+        "has_text": bool(ocr_result and ocr_result.has_text),
+    }
+
+
+def process_photo_faces_and_semantic(
+    photo_id: str,
+    storage: StorageService | None = None,
+) -> dict[str, Any]:
+    """Run face detection and optional semantic embedding for a Photo."""
+    storage = storage or StorageService()
+    photo = Photo.objects.get(id=photo_id)
+    image_path = _resolve_analysis_image_path(photo, storage)
+    if not image_path.exists():
+        raise FileNotFoundError(f"Source image not found for photo {photo_id}")
+
     face_results = (
         get_face_analyzer().detect_and_embed(image_path)
         if getattr(settings, "AI_ENABLE_FACES", True)
@@ -49,37 +103,34 @@ def process_photo_ai(
     )
     embedding_result = (
         get_semantic_embedder().embed_image(image_path)
-        if getattr(settings, "AI_ENABLE_SEMANTIC", True)
+        if getattr(settings, "AI_ENABLE_SEMANTIC", False)
         else None
     )
 
     with transaction.atomic():
-        if ocr_result is not None:
-            photo.has_text = bool(ocr_result.has_text)
-            photo.ocr_text = ocr_result.text or ""
+        locked = Photo.objects.select_for_update().get(id=photo_id)
         if embedding_result is not None and embedding_result.vector:
-            photo.semantic_embedding = embedding_result.vector
-
-        photo.ai_status = Photo.AIStatus.COMPLETED
-        photo.ai_error = ""
-        photo.save(
+            locked.semantic_embedding = embedding_result.vector
+        locked.face_status = Photo.AIStatus.COMPLETED
+        _sync_aggregate_ai_status(locked)
+        if locked.ai_status == Photo.AIStatus.COMPLETED:
+            locked.ai_error = ""
+        locked.save(
             update_fields=[
-                "has_text",
-                "ocr_text",
                 "semantic_embedding",
+                "face_status",
                 "ai_status",
                 "ai_error",
             ]
         )
 
-        # Replace previously extracted faces for idempotent reprocessing
         if getattr(settings, "AI_ENABLE_FACES", True):
-            Face.objects.filter(photo=photo).delete()
+            Face.objects.filter(photo=locked).delete()
             if face_results:
                 Face.objects.bulk_create(
                     [
                         Face(
-                            photo=photo,
+                            photo=locked,
                             bbox=item.bbox,
                             embedding=item.embedding or None,
                             confidence=item.confidence,
@@ -90,7 +141,24 @@ def process_photo_ai(
 
     return {
         "photo_id": str(photo.id),
-        "has_text": photo.has_text,
         "faces_detected": len(face_results),
         "has_embedding": bool(embedding_result and embedding_result.vector),
+    }
+
+
+def process_photo_ai(
+    photo_id: str,
+    storage: StorageService | None = None,
+) -> dict[str, Any]:
+    """
+    Execute all enabled AI pipeline stages (OCR, face detection, semantic embedding)
+    sequentially for a single Photo.
+    """
+    ocr_summary = process_photo_ocr(photo_id, storage=storage)
+    face_summary = process_photo_faces_and_semantic(photo_id, storage=storage)
+    return {
+        "photo_id": str(photo_id),
+        "has_text": ocr_summary["has_text"],
+        "faces_detected": face_summary["faces_detected"],
+        "has_embedding": face_summary["has_embedding"],
     }

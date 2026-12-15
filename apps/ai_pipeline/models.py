@@ -1,1 +1,61 @@
-# Phase 1 skeleton; Face and PersonCluster models will be added in Phase 4.
+import uuid
+
+from django.conf import settings
+from django.db import models
+from pgvector.django import VectorField
+
+
+class PersonCluster(models.Model):
+    """Represents a cluster of similar detected faces belonging to one person."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="person_clusters",
+    )
+    name = models.CharField(max_length=255, null=True, blank=True)
+    cover_face = models.ForeignKey(
+        "Face",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cover_for_clusters",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self) -> str:
+        return self.name or f"Person {str(self.id)[:8]}"
+
+
+class Face(models.Model):
+    """Represents a detected face bounding box and embedding vector within a Photo."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    photo = models.ForeignKey(
+        "gallery.Photo",
+        on_delete=models.CASCADE,
+        related_name="faces",
+    )
+    cluster = models.ForeignKey(
+        PersonCluster,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="faces",
+    )
+    bbox = models.JSONField(default=dict)
+    embedding = VectorField(dimensions=512, null=True, blank=True)
+    confidence = models.FloatField(default=0.0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-confidence", "-created_at"]
+
+    def __str__(self) -> str:
+        return f"Face {str(self.id)[:8]} on {self.photo_id}"

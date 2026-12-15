@@ -2,6 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
+from pgvector.django import VectorField
 
 
 class Photo(models.Model):
@@ -41,6 +42,7 @@ class Photo(models.Model):
     is_favorite = models.BooleanField(default=False, db_index=True)
     has_text = models.BooleanField(default=False, db_index=True)
     ocr_text = models.TextField(blank=True, default="")
+    semantic_embedding = VectorField(dimensions=512, null=True, blank=True)
     media_status = models.CharField(
         max_length=20,
         choices=MediaStatus.choices,

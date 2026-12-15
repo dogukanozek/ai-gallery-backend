@@ -105,6 +105,20 @@ THUMB_LARGE_SIZE = int(os.getenv("THUMB_LARGE_SIZE", "1080"))
 THUMB_WEBP_QUALITY = int(os.getenv("THUMB_WEBP_QUALITY", "82"))
 HASH_CHECK_MAX_BATCH = int(os.getenv("HASH_CHECK_MAX_BATCH", "2000"))
 
+# Pluggable AI adapter configuration
+AI_FACE_ADAPTER = os.getenv(
+    "AI_FACE_ADAPTER",
+    "apps.ai_pipeline.adapters.null.NullFaceAnalyzer",
+)
+AI_OCR_ADAPTER = os.getenv(
+    "AI_OCR_ADAPTER",
+    "apps.ai_pipeline.adapters.null.NullOCRAnalyzer",
+)
+AI_EMBEDDER_ADAPTER = os.getenv(
+    "AI_EMBEDDER_ADAPTER",
+    "apps.ai_pipeline.adapters.null.NullSemanticEmbedder",
+)
+
 # CORS configuration
 CORS_ALLOWED_ORIGINS = _split_csv(
     os.getenv("CORS_ALLOWED_ORIGINS", ""),

@@ -15,6 +15,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.ai_pipeline.tasks import run_ai_pipeline_for_photo
 from apps.gallery.models import Album, Photo
 from apps.gallery.pagination import AlbumCursorPagination, PhotoCursorPagination
 from apps.gallery.serializers import (
@@ -24,6 +25,7 @@ from apps.gallery.serializers import (
     BulkFavoriteSerializer,
     BulkPhotoIdsSerializer,
     CheckHashesSerializer,
+    PhotoReprocessSerializer,
     PhotoSerializer,
     PhotoUpdateSerializer,
 )
@@ -295,6 +297,10 @@ class PhotoListView(generics.ListAPIView):
         if album_id:
             qs = qs.filter(albums__id=album_id)
 
+        ai_status_param = (self.request.query_params.get("ai_status") or "").strip().upper()
+        if ai_status_param in Photo.AIStatus.values:
+            qs = qs.filter(ai_status=ai_status_param)
+
         return qs
 
 
@@ -493,3 +499,48 @@ class AlbumPhotosView(APIView):
             id=album.id
         )
         return Response(AlbumSerializer(album_with_count).data, status=status.HTTP_200_OK)
+
+
+class PhotoReprocessView(APIView):
+    """Re-enqueue failed, pending, or selected photos for AI pipeline processing."""
+
+    def post(self, request):
+        serializer = PhotoReprocessSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        photo_ids = serializer.validated_data.get("photo_ids")
+        statuses = serializer.validated_data.get("statuses")
+        reprocess_all = serializer.validated_data.get("all", False)
+
+        qs = Photo.objects.all()
+        if photo_ids:
+            qs = qs.filter(id__in=photo_ids)
+        elif not reprocess_all:
+            target_statuses = statuses or [
+                Photo.AIStatus.FAILED,
+                Photo.AIStatus.PENDING,
+            ]
+            qs = qs.filter(ai_status__in=target_statuses)
+
+        target_ids = [str(pid) for pid in qs.values_list("id", flat=True)]
+        if not target_ids:
+            return Response(
+                {"queued_count": 0, "photo_ids": []},
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        with transaction.atomic():
+            Photo.objects.filter(id__in=target_ids).update(
+                ai_status=Photo.AIStatus.PENDING,
+                ai_error="",
+            )
+            transaction.on_commit(
+                lambda ids=target_ids: [
+                    run_ai_pipeline_for_photo.delay(pid) for pid in ids
+                ]
+            )
+
+        return Response(
+            {"queued_count": len(target_ids), "photo_ids": target_ids},
+            status=status.HTTP_202_ACCEPTED,
+        )

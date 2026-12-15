@@ -11,6 +11,7 @@ from apps.gallery.views import (
     PhotoDetailView,
     PhotoListView,
     PhotoOriginalView,
+    PhotoReprocessView,
     PhotoThumbnailView,
     PhotoUploadView,
 )
@@ -31,6 +32,11 @@ urlpatterns = [
         "gallery/photos/bulk-delete/",
         PhotoBulkDeleteView.as_view(),
         name="photo-bulk-delete",
+    ),
+    path(
+        "gallery/photos/reprocess/",
+        PhotoReprocessView.as_view(),
+        name="photo-reprocess",
     ),
     path(
         "gallery/photos/<uuid:photo_id>/",

@@ -56,6 +56,7 @@ class PhotoSerializer(serializers.ModelSerializer):
             "ocr_text",
             "media_status",
             "ai_status",
+            "ai_error",
             "created_at",
             "thumb_300_url",
             "thumb_1080_url",
@@ -160,3 +161,20 @@ class AlbumPhotosActionSerializer(BulkPhotoIdsSerializer):
     """Validates adding or removing photos from an album."""
 
     action = serializers.ChoiceField(choices=["add", "remove"], default="add")
+
+
+class PhotoReprocessSerializer(serializers.Serializer):
+    """Validates requests to re-queue photos through the AI pipeline."""
+
+    photo_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        required=False,
+        allow_empty=True,
+        max_length=500,
+    )
+    statuses = serializers.ListField(
+        child=serializers.ChoiceField(choices=Photo.AIStatus.values),
+        required=False,
+        allow_empty=False,
+    )
+    all = serializers.BooleanField(required=False, default=False)

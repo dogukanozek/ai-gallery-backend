@@ -203,3 +203,149 @@ class GalleryIngestionTests(TestCase):
         with Image.open(thumb_1080) as t1080:
             self.assertEqual(t1080.format, "WEBP")
             self.assertEqual(t1080.size, (1080, 810))
+
+
+class GalleryManagementAndAlbumTests(TestCase):
+    """Tests for Phase 3 photo listing, cursor pagination, bulk actions, media serving, and albums."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.storage = StorageService(root=Path(self.temp_dir.name))
+        self.storage.ensure_base_dirs()
+
+    def _create_photo_on_disk(
+        self,
+        filename: str,
+        color: tuple[int, int, int] = (50, 90, 140),
+        is_favorite: bool = False,
+        relative_source_path: str = "",
+    ):
+        img_bytes = _create_test_image_bytes(size=(600, 400))
+        # Make bytes unique per filename so sha256 is unique
+        unique_bytes = img_bytes + filename.encode("utf-8")
+        sha256 = hashlib.sha256(unique_bytes).hexdigest()
+        rel_path = self.storage.get_original_relative_path(sha256, ".jpg")
+        abs_path = self.storage.resolve_path(rel_path)
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        abs_path.write_bytes(img_bytes)
+
+        photo = Photo.objects.create(
+            original_filename=filename,
+            relative_source_path=relative_source_path or filename,
+            file_path=rel_path,
+            sha256=sha256,
+            file_size=len(img_bytes),
+            is_favorite=is_favorite,
+        )
+        process_photo_media(str(photo.id), storage=self.storage)
+        photo.refresh_from_db()
+        return photo
+
+    def test_photo_list_cursor_pagination_and_filters(self):
+        with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
+            p1 = self._create_photo_on_disk("beach_sunset.jpg", is_favorite=True)
+            p2 = self._create_photo_on_disk("mountain_hike.jpg", is_favorite=False)
+            p3 = self._create_photo_on_disk("beach_morning.jpg", is_favorite=True)
+
+            # Cursor pagination with page_size=2
+            page1 = self.client.get("/api/gallery/photos/?page_size=2")
+            self.assertEqual(page1.status_code, status.HTTP_200_OK)
+            data1 = page1.json()
+            self.assertEqual(len(data1["results"]), 2)
+            self.assertIsNotNone(data1["next"])
+
+            # Follow next cursor URL
+            next_path = data1["next"].split("http://testserver")[-1]
+            page2 = self.client.get(next_path)
+            self.assertEqual(page2.status_code, status.HTTP_200_OK)
+            self.assertEqual(len(page2.json()["results"]), 1)
+
+            # Favorite filter
+            fav_res = self.client.get("/api/gallery/photos/?favorite=true")
+            self.assertEqual(len(fav_res.json()["results"]), 2)
+
+            # Filename search filter
+            search_res = self.client.get("/api/gallery/photos/?search=mountain")
+            self.assertEqual(len(search_res.json()["results"]), 1)
+            self.assertEqual(search_res.json()["results"][0]["id"], str(p2.id))
+
+    def test_bulk_favorite_and_bulk_delete(self):
+        with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
+            p1 = self._create_photo_on_disk("one.jpg")
+            p2 = self._create_photo_on_disk("two.jpg")
+
+            fav_resp = self.client.post(
+                "/api/gallery/photos/bulk-favorite/",
+                data={"photo_ids": [str(p1.id), str(p2.id)], "is_favorite": True},
+                format="json",
+            )
+            self.assertEqual(fav_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(fav_resp.json()["updated_count"], 2)
+            self.assertTrue(Photo.objects.get(id=p1.id).is_favorite)
+
+            del_resp = self.client.post(
+                "/api/gallery/photos/bulk-delete/",
+                data={"photo_ids": [str(p1.id), str(p2.id)]},
+                format="json",
+            )
+            self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(del_resp.json()["deleted_count"], 2)
+            self.assertEqual(Photo.objects.count(), 0)
+            self.assertFalse(self.storage.resolve_path(p1.file_path).exists())
+            self.assertFalse(self.storage.resolve_path(p1.thumb_300_path).exists())
+
+    def test_thumbnail_and_original_download_endpoints(self):
+        with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
+            photo = self._create_photo_on_disk("portrait.jpg")
+
+            thumb_resp = self.client.get(f"/api/gallery/photos/{photo.id}/thumb/300/")
+            self.assertEqual(thumb_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(thumb_resp["Content-Type"], "image/webp")
+            self.assertGreater(len(b"".join(thumb_resp.streaming_content)), 0)
+
+            dl_resp = self.client.get(
+                f"/api/gallery/photos/{photo.id}/original/?download=1"
+            )
+            self.assertEqual(dl_resp.status_code, status.HTTP_200_OK)
+            self.assertIn("attachment", dl_resp["Content-Disposition"])
+            self.assertIn("portrait.jpg", dl_resp["Content-Disposition"])
+            self.assertGreater(len(b"".join(dl_resp.streaming_content)), 0)
+
+    def test_album_crud_and_photo_assignment(self):
+        with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
+            p1 = self._create_photo_on_disk("a1.jpg")
+            p2 = self._create_photo_on_disk("a2.jpg")
+
+            create_resp = self.client.post(
+                "/api/gallery/albums/",
+                data={"title": "Summer 2026", "photo_ids": [str(p1.id)]},
+                format="json",
+            )
+            self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+            album_id = create_resp.json()["id"]
+            self.assertEqual(create_resp.json()["photo_count"], 1)
+            self.assertEqual(create_resp.json()["cover_photo"], str(p1.id))
+
+            add_resp = self.client.post(
+                f"/api/gallery/albums/{album_id}/photos/",
+                data={"photo_ids": [str(p2.id)], "action": "add"},
+                format="json",
+            )
+            self.assertEqual(add_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(add_resp.json()["photo_count"], 2)
+
+            filtered = self.client.get(f"/api/gallery/photos/?album={album_id}")
+            self.assertEqual(len(filtered.json()["results"]), 2)
+
+            patch_resp = self.client.patch(
+                f"/api/gallery/albums/{album_id}/",
+                data={"title": "Summer Trips"},
+                format="json",
+            )
+            self.assertEqual(patch_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(patch_resp.json()["title"], "Summer Trips")
+
+            del_resp = self.client.delete(f"/api/gallery/albums/{album_id}/")
+            self.assertEqual(del_resp.status_code, status.HTTP_204_NO_CONTENT)

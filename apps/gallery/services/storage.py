@@ -94,3 +94,9 @@ class StorageService:
     @staticmethod
     def discard_staged_file(tmp_path: Path) -> None:
         tmp_path.unlink(missing_ok=True)
+
+    def delete_photo_files(self, photo) -> None:
+        """Remove original and thumbnail files for a photo from local storage."""
+        for rel_path in (photo.file_path, photo.thumb_300_path, photo.thumb_1080_path):
+            if rel_path:
+                self.resolve_path(rel_path).unlink(missing_ok=True)

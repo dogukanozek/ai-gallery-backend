@@ -1,6 +1,19 @@
 from django.urls import path
 
-from apps.gallery.views import CheckHashesView, HealthCheckView, PhotoUploadView
+from apps.gallery.views import (
+    AlbumDetailView,
+    AlbumListCreateView,
+    AlbumPhotosView,
+    CheckHashesView,
+    HealthCheckView,
+    PhotoBulkDeleteView,
+    PhotoBulkFavoriteView,
+    PhotoDetailView,
+    PhotoListView,
+    PhotoOriginalView,
+    PhotoThumbnailView,
+    PhotoUploadView,
+)
 
 app_name = "gallery"
 
@@ -8,4 +21,41 @@ urlpatterns = [
     path("health/", HealthCheckView.as_view(), name="health"),
     path("gallery/check-hashes/", CheckHashesView.as_view(), name="check-hashes"),
     path("gallery/upload/", PhotoUploadView.as_view(), name="upload"),
+    path("gallery/photos/", PhotoListView.as_view(), name="photo-list"),
+    path(
+        "gallery/photos/bulk-favorite/",
+        PhotoBulkFavoriteView.as_view(),
+        name="photo-bulk-favorite",
+    ),
+    path(
+        "gallery/photos/bulk-delete/",
+        PhotoBulkDeleteView.as_view(),
+        name="photo-bulk-delete",
+    ),
+    path(
+        "gallery/photos/<uuid:photo_id>/",
+        PhotoDetailView.as_view(),
+        name="photo-detail",
+    ),
+    path(
+        "gallery/photos/<uuid:photo_id>/thumb/<int:size>/",
+        PhotoThumbnailView.as_view(),
+        name="photo-thumb",
+    ),
+    path(
+        "gallery/photos/<uuid:photo_id>/original/",
+        PhotoOriginalView.as_view(),
+        name="photo-original",
+    ),
+    path("gallery/albums/", AlbumListCreateView.as_view(), name="album-list-create"),
+    path(
+        "gallery/albums/<uuid:album_id>/",
+        AlbumDetailView.as_view(),
+        name="album-detail",
+    ),
+    path(
+        "gallery/albums/<uuid:album_id>/photos/",
+        AlbumPhotosView.as_view(),
+        name="album-photos",
+    ),
 ]

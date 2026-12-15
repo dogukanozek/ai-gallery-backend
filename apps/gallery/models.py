@@ -65,3 +65,36 @@ class Photo(models.Model):
 
     def __str__(self) -> str:
         return f"{self.original_filename} ({self.sha256[:8]})"
+
+
+class Album(models.Model):
+    """Represents a user-created collection of photos."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="albums",
+    )
+    title = models.CharField(max_length=255)
+    cover_photo = models.ForeignKey(
+        Photo,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cover_for_albums",
+    )
+    photos = models.ManyToManyField(
+        Photo,
+        related_name="albums",
+        blank=True,
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self) -> str:
+        return self.title

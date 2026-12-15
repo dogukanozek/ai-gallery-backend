@@ -1,17 +1,32 @@
 import logging
+import mimetypes
 from pathlib import Path
 
 import redis
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
+from django.db.models import Count, Q
+from django.db.models.functions import Coalesce
+from django.http import FileResponse, Http404
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import status
+from rest_framework import generics, status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.gallery.models import Photo
-from apps.gallery.serializers import CheckHashesSerializer
+from apps.gallery.models import Album, Photo
+from apps.gallery.pagination import AlbumCursorPagination, PhotoCursorPagination
+from apps.gallery.serializers import (
+    AlbumCreateSerializer,
+    AlbumPhotosActionSerializer,
+    AlbumSerializer,
+    BulkFavoriteSerializer,
+    BulkPhotoIdsSerializer,
+    CheckHashesSerializer,
+    PhotoSerializer,
+    PhotoUpdateSerializer,
+)
 from apps.gallery.services.storage import StorageService, UnsupportedMediaError
 from apps.gallery.tasks import process_uploaded_photo
 
@@ -250,3 +265,231 @@ class PhotoUploadView(APIView):
             },
             status=response_status,
         )
+
+
+class PhotoListView(generics.ListAPIView):
+    """Cursor-paginated gallery listing with date sorting, favorite, album, and filename filters."""
+
+    serializer_class = PhotoSerializer
+    pagination_class = PhotoCursorPagination
+
+    def get_queryset(self):
+        qs = Photo.objects.annotate(
+            effective_date=Coalesce("taken_at", "created_at")
+        )
+
+        favorite_param = self.request.query_params.get("favorite")
+        if favorite_param in ("true", "1", "yes"):
+            qs = qs.filter(is_favorite=True)
+        elif favorite_param in ("false", "0", "no"):
+            qs = qs.filter(is_favorite=False)
+
+        search_param = (self.request.query_params.get("search") or "").strip()
+        if search_param:
+            qs = qs.filter(
+                Q(original_filename__icontains=search_param)
+                | Q(relative_source_path__icontains=search_param)
+            )
+
+        album_id = (self.request.query_params.get("album") or "").strip()
+        if album_id:
+            qs = qs.filter(albums__id=album_id)
+
+        return qs
+
+
+class PhotoDetailView(APIView):
+    """Retrieve, update favorite status, or delete a single photo."""
+
+    def get(self, request, photo_id):
+        photo = get_object_or_404(Photo, id=photo_id)
+        return Response(PhotoSerializer(photo).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, photo_id):
+        photo = get_object_or_404(Photo, id=photo_id)
+        serializer = PhotoUpdateSerializer(photo, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(PhotoSerializer(photo).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, photo_id):
+        photo = get_object_or_404(Photo, id=photo_id)
+        storage = StorageService()
+        storage.delete_photo_files(photo)
+        photo.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class PhotoBulkFavoriteView(APIView):
+    """Set or clear favorite status for multiple photos in a single request."""
+
+    def post(self, request):
+        serializer = BulkFavoriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        photo_ids = serializer.validated_data["photo_ids"]
+        is_favorite = serializer.validated_data["is_favorite"]
+
+        updated = Photo.objects.filter(id__in=photo_ids).update(is_favorite=is_favorite)
+        return Response(
+            {"updated_count": updated, "is_favorite": is_favorite},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PhotoBulkDeleteView(APIView):
+    """Delete multiple photos from both the database and local disk storage."""
+
+    def post(self, request):
+        serializer = BulkPhotoIdsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        photo_ids = serializer.validated_data["photo_ids"]
+
+        storage = StorageService()
+        photos = list(Photo.objects.filter(id__in=photo_ids))
+        for photo in photos:
+            storage.delete_photo_files(photo)
+
+        deleted_count, _ = Photo.objects.filter(
+            id__in=[p.id for p in photos]
+        ).delete()
+        return Response(
+            {"deleted_count": deleted_count},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PhotoThumbnailView(APIView):
+    """Serve 300px or 1080px WebP thumbnails (falling back to original while processing)."""
+
+    def get(self, request, photo_id, size):
+        if size not in (settings.THUMB_SMALL_SIZE, settings.THUMB_LARGE_SIZE):
+            raise Http404("Unsupported thumbnail size.")
+
+        photo = get_object_or_404(Photo, id=photo_id)
+        storage = StorageService()
+
+        rel_thumb = (
+            photo.thumb_300_path
+            if size == settings.THUMB_SMALL_SIZE
+            else photo.thumb_1080_path
+        )
+        if rel_thumb:
+            thumb_path = storage.resolve_path(rel_thumb)
+            if thumb_path.exists():
+                response = FileResponse(open(thumb_path, "rb"), content_type="image/webp")
+                response["Cache-Control"] = "public, max-age=31536000, immutable"
+                return response
+
+        # Fallback to original if Celery thumbnail generation has not completed yet
+        orig_path = storage.resolve_path(photo.file_path)
+        if not orig_path.exists():
+            raise Http404("Media file not found.")
+
+        content_type, _ = mimetypes.guess_type(orig_path.name)
+        response = FileResponse(
+            open(orig_path, "rb"),
+            content_type=content_type or "application/octet-stream",
+        )
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class PhotoOriginalView(APIView):
+    """Serve the original uploaded photo for full-zoom inspection or file download."""
+
+    def get(self, request, photo_id):
+        photo = get_object_or_404(Photo, id=photo_id)
+        storage = StorageService()
+        orig_path = storage.resolve_path(photo.file_path)
+        if not orig_path.exists():
+            raise Http404("Original file not found.")
+
+        as_attachment = request.query_params.get("download") in ("1", "true", "yes")
+        content_type, _ = mimetypes.guess_type(photo.original_filename)
+        return FileResponse(
+            open(orig_path, "rb"),
+            as_attachment=as_attachment,
+            filename=photo.original_filename,
+            content_type=content_type or "application/octet-stream",
+        )
+
+
+class AlbumListCreateView(generics.ListCreateAPIView):
+    """Cursor-paginated album listing and album creation."""
+
+    pagination_class = AlbumCursorPagination
+
+    def get_queryset(self):
+        return Album.objects.annotate(photo_count=Count("photos"))
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return AlbumCreateSerializer
+        return AlbumSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        album = serializer.save()
+        album_with_count = Album.objects.annotate(photo_count=Count("photos")).get(
+            id=album.id
+        )
+        return Response(
+            AlbumSerializer(album_with_count).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class AlbumDetailView(APIView):
+    """Retrieve, rename/update cover, or delete an album."""
+
+    def get(self, request, album_id):
+        album = get_object_or_404(
+            Album.objects.annotate(photo_count=Count("photos")),
+            id=album_id,
+        )
+        return Response(AlbumSerializer(album).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, album_id):
+        album = get_object_or_404(Album, id=album_id)
+        serializer = AlbumSerializer(album, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        album_with_count = Album.objects.annotate(photo_count=Count("photos")).get(
+            id=album.id
+        )
+        return Response(AlbumSerializer(album_with_count).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, album_id):
+        album = get_object_or_404(Album, id=album_id)
+        album.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AlbumPhotosView(APIView):
+    """Add or remove photos from an album."""
+
+    def post(self, request, album_id):
+        album = get_object_or_404(Album, id=album_id)
+        serializer = AlbumPhotosActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        photo_ids = serializer.validated_data["photo_ids"]
+        action = serializer.validated_data["action"]
+        photos = list(Photo.objects.filter(id__in=photo_ids))
+
+        if action == "add":
+            album.photos.add(*photos)
+            if album.cover_photo_id is None and photos:
+                album.cover_photo = photos[0]
+                album.save(update_fields=["cover_photo"])
+        else:
+            album.photos.remove(*photos)
+            if album.cover_photo_id and any(p.id == album.cover_photo_id for p in photos):
+                album.cover_photo = album.photos.first()
+                album.save(update_fields=["cover_photo"])
+
+        album_with_count = Album.objects.annotate(photo_count=Count("photos")).get(
+            id=album.id
+        )
+        return Response(AlbumSerializer(album_with_count).data, status=status.HTTP_200_OK)

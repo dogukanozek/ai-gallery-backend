@@ -1,6 +1,8 @@
 from django.conf import settings
 from rest_framework import serializers
 
+from apps.gallery.models import Album, Photo
+
 
 class CheckHashesSerializer(serializers.Serializer):
     """Validates a batch of SHA-256 hashes for pre-upload deduplication."""
@@ -8,7 +10,9 @@ class CheckHashesSerializer(serializers.Serializer):
     hashes = serializers.ListField(
         child=serializers.RegexField(
             regex=r"^[a-fA-F0-9]{64}$",
-            error_messages={"invalid": "Each hash must be a 64-character hex SHA-256 string."},
+            error_messages={
+                "invalid": "Each hash must be a 64-character hex SHA-256 string."
+            },
         ),
         allow_empty=True,
         max_length=settings.HASH_CHECK_MAX_BATCH,
@@ -23,3 +27,136 @@ class CheckHashesSerializer(serializers.Serializer):
                 seen.add(lowered)
                 normalized.append(lowered)
         return normalized
+
+
+class PhotoSerializer(serializers.ModelSerializer):
+    """Serializes a Photo with relative media URLs and display date."""
+
+    display_date = serializers.SerializerMethodField()
+    thumb_300_url = serializers.SerializerMethodField()
+    thumb_1080_url = serializers.SerializerMethodField()
+    original_url = serializers.SerializerMethodField()
+    download_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Photo
+        fields = [
+            "id",
+            "original_filename",
+            "relative_source_path",
+            "sha256",
+            "file_size",
+            "width",
+            "height",
+            "taken_at",
+            "display_date",
+            "exif_data",
+            "is_favorite",
+            "has_text",
+            "ocr_text",
+            "media_status",
+            "ai_status",
+            "created_at",
+            "thumb_300_url",
+            "thumb_1080_url",
+            "original_url",
+            "download_url",
+        ]
+        read_only_fields = fields
+
+    def get_display_date(self, obj: Photo) -> str:
+        dt = obj.taken_at or obj.created_at
+        return dt.isoformat() if dt else ""
+
+    def get_thumb_300_url(self, obj: Photo) -> str:
+        return f"/api/gallery/photos/{obj.id}/thumb/300/"
+
+    def get_thumb_1080_url(self, obj: Photo) -> str:
+        return f"/api/gallery/photos/{obj.id}/thumb/1080/"
+
+    def get_original_url(self, obj: Photo) -> str:
+        return f"/api/gallery/photos/{obj.id}/original/"
+
+    def get_download_url(self, obj: Photo) -> str:
+        return f"/api/gallery/photos/{obj.id}/original/?download=1"
+
+
+class PhotoUpdateSerializer(serializers.ModelSerializer):
+    """Allows updating mutable photo attributes such as favorite status."""
+
+    class Meta:
+        model = Photo
+        fields = ["is_favorite"]
+
+
+class BulkPhotoIdsSerializer(serializers.Serializer):
+    """Validates a non-empty list of photo UUIDs for bulk operations."""
+
+    photo_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        allow_empty=False,
+        max_length=500,
+    )
+
+
+class BulkFavoriteSerializer(BulkPhotoIdsSerializer):
+    """Validates bulk favorite toggle payload."""
+
+    is_favorite = serializers.BooleanField()
+
+
+class AlbumSerializer(serializers.ModelSerializer):
+    """Serializes an Album with photo count and cover thumbnail URL."""
+
+    photo_count = serializers.IntegerField(read_only=True, default=0)
+    cover_thumb_300_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Album
+        fields = [
+            "id",
+            "title",
+            "cover_photo",
+            "cover_thumb_300_url",
+            "photo_count",
+            "created_at",
+        ]
+        read_only_fields = ["id", "cover_thumb_300_url", "photo_count", "created_at"]
+
+    def get_cover_thumb_300_url(self, obj: Album) -> str | None:
+        if obj.cover_photo_id:
+            return f"/api/gallery/photos/{obj.cover_photo_id}/thumb/300/"
+        return None
+
+
+class AlbumCreateSerializer(serializers.ModelSerializer):
+    """Validates album creation with optional initial photo IDs."""
+
+    photo_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        required=False,
+        allow_empty=True,
+        write_only=True,
+    )
+
+    class Meta:
+        model = Album
+        fields = ["id", "title", "cover_photo", "photo_ids"]
+        read_only_fields = ["id"]
+
+    def create(self, validated_data):
+        photo_ids = validated_data.pop("photo_ids", [])
+        album = Album.objects.create(**validated_data)
+        if photo_ids:
+            photos = list(Photo.objects.filter(id__in=photo_ids))
+            album.photos.add(*photos)
+            if album.cover_photo_id is None and photos:
+                album.cover_photo = photos[0]
+                album.save(update_fields=["cover_photo"])
+        return album
+
+
+class AlbumPhotosActionSerializer(BulkPhotoIdsSerializer):
+    """Validates adding or removing photos from an album."""
+
+    action = serializers.ChoiceField(choices=["add", "remove"], default="add")

@@ -16,8 +16,10 @@ from apps.gallery.views import (
     PhotoListView,
     PhotoOriginalView,
     PhotoReprocessView,
+    PhotoSemanticSearchView,
     PhotoThumbnailView,
     PhotoUploadView,
+    SimilarFramesView,
 )
 
 app_name = "gallery"
@@ -27,6 +29,16 @@ urlpatterns = [
     path("gallery/check-hashes/", CheckHashesView.as_view(), name="check-hashes"),
     path("gallery/upload/", PhotoUploadView.as_view(), name="upload"),
     path("gallery/photos/", PhotoListView.as_view(), name="photo-list"),
+    path(
+        "gallery/photos/semantic-search/",
+        PhotoSemanticSearchView.as_view(),
+        name="photo-semantic-search",
+    ),
+    path(
+        "gallery/photos/similar/",
+        SimilarFramesView.as_view(),
+        name="photo-similar",
+    ),
     path(
         "gallery/photos/bulk-favorite/",
         PhotoBulkFavoriteView.as_view(),

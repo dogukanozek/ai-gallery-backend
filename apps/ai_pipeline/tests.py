@@ -346,3 +346,90 @@ class FaceClusteringAndPeopleTests(TestCase):
         self.assertEqual(merge_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(merge_resp.json()["photo_count"], 3)
         self.assertEqual(PersonCluster.objects.count(), 1)
+
+
+class SemanticSearchAndSimilarFramesTests(TestCase):
+    """Tests for Phase 7 FastEmbed CLIP adapter, semantic search, and similar frames."""
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_clip_adapter_registered(self):
+        adapter = get_semantic_embedder(
+            "apps.ai_pipeline.adapters.embedder_clip.FastEmbedCLIPAdapter"
+        )
+        self.assertIsInstance(adapter, BaseSemanticEmbedder)
+
+    def test_semantic_search_ranks_by_cosine_similarity(self):
+        vec_street = [1.0] + [0.0] * 511
+        vec_beach = [0.0, 1.0] + [0.0] * 510
+
+        p_street = Photo.objects.create(
+            original_filename="night_street.jpg",
+            file_path="originals/11/night_street.jpg",
+            sha256="1" * 64,
+            semantic_embedding=vec_street,
+        )
+        Photo.objects.create(
+            original_filename="sunny_beach.jpg",
+            file_path="originals/22/sunny_beach.jpg",
+            sha256="2" * 64,
+            semantic_embedding=vec_beach,
+        )
+
+        class _StreetQueryEmbedder(BaseSemanticEmbedder):
+            def embed_image(self, image_path: Path) -> SemanticEmbeddingResult:
+                return SemanticEmbeddingResult(vector=vec_street)
+
+            def embed_text(self, query: str) -> SemanticEmbeddingResult:
+                return SemanticEmbeddingResult(vector=vec_street)
+
+        with patch(
+            "apps.gallery.views.get_semantic_embedder",
+            return_value=_StreetQueryEmbedder(),
+        ):
+            resp = self.client.get(
+                "/api/gallery/photos/semantic-search/?q=night%20street&min_similarity=0.5"
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        results = resp.json()["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["id"], str(p_street.id))
+        self.assertGreaterEqual(results[0]["similarity"], 0.99)
+
+    def test_similar_frames_groups_consecutive_similar_shots(self):
+        from datetime import datetime, timezone as dt_timezone
+
+        vec_a1 = [1.0, 0.0] + [0.0] * 510
+        vec_a2 = [0.99, 0.14] + [0.0] * 510  # cosine sim ~ 0.99
+        vec_b = [0.0, 0.0, 1.0] + [0.0] * 509
+
+        p1 = Photo.objects.create(
+            original_filename="shot_1.jpg",
+            file_path="originals/33/shot_1.jpg",
+            sha256="3" * 64,
+            taken_at=datetime(2026, 12, 1, 10, 0, 0, tzinfo=dt_timezone.utc),
+            semantic_embedding=vec_a1,
+        )
+        p2 = Photo.objects.create(
+            original_filename="shot_2.jpg",
+            file_path="originals/44/shot_2.jpg",
+            sha256="4" * 64,
+            taken_at=datetime(2026, 12, 1, 10, 0, 2, tzinfo=dt_timezone.utc),
+            semantic_embedding=vec_a2,
+        )
+        Photo.objects.create(
+            original_filename="other.jpg",
+            file_path="originals/55/other.jpg",
+            sha256="5" * 64,
+            taken_at=datetime(2026, 12, 1, 10, 5, 0, tzinfo=dt_timezone.utc),
+            semantic_embedding=vec_b,
+        )
+
+        resp = self.client.get("/api/gallery/photos/similar/?threshold=0.90")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = resp.json()
+        self.assertEqual(data["group_count"], 1)
+        group_ids = [p["id"] for p in data["groups"][0]["photos"]]
+        self.assertEqual(group_ids, [str(p1.id), str(p2.id)])

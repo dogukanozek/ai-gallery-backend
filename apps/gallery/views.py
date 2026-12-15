@@ -13,6 +13,7 @@ from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from PIL import Image, ImageOps
+from pgvector.django import CosineDistance
 from rest_framework import generics, status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
@@ -20,6 +21,7 @@ from rest_framework.views import APIView
 
 from apps.ai_pipeline.clustering import merge_person_clusters
 from apps.ai_pipeline.models import Face, PersonCluster
+from apps.ai_pipeline.registry import get_semantic_embedder
 from apps.ai_pipeline.tasks import run_ai_pipeline_for_photo
 from apps.gallery.models import Album, Photo
 from apps.gallery.pagination import (
@@ -696,3 +698,123 @@ class FaceCropView(APIView):
         response = HttpResponse(buf.getvalue(), content_type="image/webp")
         response["Cache-Control"] = "public, max-age=86400"
         return response
+
+
+class PhotoSemanticSearchView(APIView):
+    """Natural-language semantic photo search using pgvector HNSW cosine distance."""
+
+    def get(self, request):
+        query = (request.query_params.get("q") or "").strip()
+        if not query:
+            return Response(
+                {"detail": "Query parameter 'q' is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            limit = min(max(1, int(request.query_params.get("limit", 40))), 200)
+        except (TypeError, ValueError):
+            limit = 40
+
+        try:
+            min_similarity = float(request.query_params.get("min_similarity", 0.12))
+        except (TypeError, ValueError):
+            min_similarity = 0.12
+
+        embed_result = get_semantic_embedder().embed_text(query)
+        if not embed_result.vector:
+            return Response(
+                {"query": query, "results": []},
+                status=status.HTTP_200_OK,
+            )
+
+        max_distance = max(0.0, 1.0 - min_similarity)
+        matches = list(
+            Photo.objects.filter(semantic_embedding__isnull=False)
+            .annotate(
+                distance=CosineDistance("semantic_embedding", embed_result.vector)
+            )
+            .filter(distance__lte=max_distance)
+            .order_by("distance")[:limit]
+        )
+
+        serialized = PhotoSerializer(matches, many=True).data
+        for item, photo_obj in zip(serialized, matches):
+            item["similarity"] = round(max(0.0, 1.0 - float(photo_obj.distance)), 4)
+
+        return Response(
+            {"query": query, "results": serialized},
+            status=status.HTTP_200_OK,
+        )
+
+
+class SimilarFramesView(APIView):
+    """Group consecutive shots with high semantic cosine similarity for cleanup."""
+
+    def get(self, request):
+        import numpy as np
+
+        default_threshold = float(
+            getattr(settings, "SIMILAR_FRAMES_THRESHOLD", 0.90)
+        )
+        try:
+            threshold = float(request.query_params.get("threshold", default_threshold))
+        except (TypeError, ValueError):
+            threshold = default_threshold
+        threshold = max(0.5, min(0.999, threshold))
+
+        photos = list(
+            Photo.objects.filter(semantic_embedding__isnull=False)
+            .annotate(effective_date=Coalesce("taken_at", "created_at"))
+            .order_by("effective_date", "id")
+        )
+
+        if len(photos) < 2:
+            return Response(
+                {"threshold": threshold, "group_count": 0, "groups": []},
+                status=status.HTTP_200_OK,
+            )
+
+        vectors = []
+        for photo in photos:
+            vec = np.asarray(photo.semantic_embedding, dtype=np.float32)
+            norm = float(np.linalg.norm(vec))
+            vectors.append(vec / norm if norm > 0 else vec)
+
+        groups_raw: list[tuple[list[Photo], list[float]]] = []
+        current_group: list[Photo] = [photos[0]]
+        current_sims: list[float] = []
+
+        for idx in range(1, len(photos)):
+            sim = float(np.dot(vectors[idx - 1], vectors[idx]))
+            if sim >= threshold:
+                current_group.append(photos[idx])
+                current_sims.append(sim)
+            else:
+                if len(current_group) >= 2:
+                    groups_raw.append((current_group, current_sims))
+                current_group = [photos[idx]]
+                current_sims = []
+
+        if len(current_group) >= 2:
+            groups_raw.append((current_group, current_sims))
+
+        serialized_groups = []
+        for g_idx, (group_photos, sims) in enumerate(groups_raw):
+            avg_sim = sum(sims) / len(sims) if sims else threshold
+            serialized_groups.append(
+                {
+                    "group_id": f"group-{g_idx + 1}",
+                    "avg_similarity": round(avg_sim, 4),
+                    "photos": PhotoSerializer(group_photos, many=True).data,
+                }
+            )
+
+        return Response(
+            {
+                "threshold": threshold,
+                "group_count": len(serialized_groups),
+                "groups": serialized_groups,
+            },
+            status=status.HTTP_200_OK,
+        )

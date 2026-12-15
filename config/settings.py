@@ -123,7 +123,14 @@ AI_OCR_ADAPTER = os.getenv(
 OCR_MIN_CONFIDENCE = float(os.getenv("OCR_MIN_CONFIDENCE", "0.5"))
 AI_EMBEDDER_ADAPTER = os.getenv(
     "AI_EMBEDDER_ADAPTER",
-    "apps.ai_pipeline.adapters.null.NullSemanticEmbedder",
+    "apps.ai_pipeline.adapters.embedder_clip.FastEmbedCLIPAdapter",
+)
+CLIP_VISION_MODEL = os.getenv(
+    "CLIP_VISION_MODEL", "Qdrant/clip-ViT-B-32-vision"
+)
+CLIP_TEXT_MODEL = os.getenv("CLIP_TEXT_MODEL", "Qdrant/clip-ViT-B-32-text")
+SIMILAR_FRAMES_THRESHOLD = float(
+    os.getenv("SIMILAR_FRAMES_THRESHOLD", "0.90")
 )
 
 # CORS configuration

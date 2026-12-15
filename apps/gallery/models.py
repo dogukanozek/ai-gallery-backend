@@ -3,7 +3,7 @@ import uuid
 from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models
-from pgvector.django import VectorField
+from pgvector.django import HnswIndex, VectorField
 
 
 class Photo(models.Model):
@@ -68,6 +68,13 @@ class Photo(models.Model):
                 fields=["ocr_text"],
                 name="photo_ocr_trgm_gin_idx",
                 opclasses=["gin_trgm_ops"],
+            ),
+            HnswIndex(
+                name="photo_semantic_hnsw_idx",
+                fields=["semantic_embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
             ),
         ]
 

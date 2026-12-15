@@ -10,3 +10,4 @@ python-dotenv==1.0.1
 gunicorn==23.0.0
 rapidocr-onnxruntime==1.4.4
 insightface==0.7.3
+fastembed==0.10.0

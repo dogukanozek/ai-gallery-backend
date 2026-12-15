@@ -1,120 +1,101 @@
-from datetime import datetime, timezone as dt_timezone
+import io
 from pathlib import Path
 from typing import Any
 
+import blurhash
+import pyvips
 from django.conf import settings
-from django.utils import timezone
-from PIL import ExifTags, Image, ImageOps
+from PIL import Image
 
-from apps.gallery.services.storage import StorageService
+from apps.gallery.services.exif import (
+    extract_raw_preview_bytes,
+    read_exif_metadata,
+)
+from apps.gallery.services.storage import RAW_IMAGE_EXTENSIONS, StorageService
 
-EXIF_DATE_KEYS = ("DateTimeOriginal", "DateTimeDigitized", "DateTime")
-EXIF_DATETIME_FORMATS = ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S")
-
-
-def _sanitize_exif_value(value: Any) -> Any:
-    """Convert Pillow EXIF types (IFDRational, bytes, tuples) into JSON-safe values."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if value == value else None  # guard NaN
-    if isinstance(value, bytes):
-        if len(value) > 256:
-            return f"<bytes:{len(value)}>"
-        return value.decode("utf-8", errors="replace").rstrip("\x00")
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_exif_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _sanitize_exif_value(v) for k, v in value.items()}
-    # Handle PIL.TiffImagePlugin.IFDRational and similar numeric objects
-    try:
-        return float(value)
-    except (TypeError, ValueError, ZeroDivisionError):
-        return str(value)
+ROTATED_EXIF_ORIENTATIONS = {5, 6, 7, 8, "Rotate 90 CW", "Rotate 270 CW", "Mirror horizontal and rotate 270 CW", "Mirror horizontal and rotate 90 CW"}
 
 
-def extract_exif_metadata(image: Image.Image) -> tuple[dict[str, Any], datetime | None]:
-    """Extract sanitized EXIF metadata and capture timestamp from a Pillow Image."""
-    raw_exif = image.getexif()
-    if not raw_exif:
-        return {}, None
+def _compute_blurhash_from_file(thumb_path: Path) -> str:
+    """
+    Compute a compact BlurHash string from the saved 300px WebP thumbnail without
+    touching or re-reading the full-resolution original image stream.
+    """
+    tiny = pyvips.Image.thumbnail(str(thumb_path), 32, height=32)
+    if tiny.hasalpha():
+        tiny = tiny.flatten(background=[15, 17, 21])
+    if tiny.bands == 1:
+        tiny = tiny.bandjoin([tiny, tiny])
+    elif tiny.bands > 3:
+        tiny = tiny.extract_band(0, n=3)
+    if tiny.interpretation != "srgb":
+        tiny = tiny.colourspace("srgb")
 
-    parsed: dict[str, Any] = {}
-    for tag_id, value in raw_exif.items():
-        tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-        if tag_name == "GPSInfo" and hasattr(raw_exif, "get_ifd"):
-            try:
-                gps_ifd = raw_exif.get_ifd(tag_id)
-                gps_dict = {
-                    ExifTags.GPSTAGS.get(k, str(k)): _sanitize_exif_value(v)
-                    for k, v in gps_ifd.items()
-                }
-                parsed["GPSInfo"] = gps_dict
-                continue
-            except Exception:
-                pass
-        parsed[str(tag_name)] = _sanitize_exif_value(value)
-
-    # Also pull SubIFD (ExifOffset) tags like DateTimeOriginal, ExposureTime, FNumber, ISOSpeedRatings
-    if hasattr(raw_exif, "get_ifd"):
-        try:
-            exif_ifd = raw_exif.get_ifd(ExifTags.IFD.Exif)
-            for tag_id, value in exif_ifd.items():
-                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
-                parsed[str(tag_name)] = _sanitize_exif_value(value)
-        except Exception:
-            pass
-
-    taken_at = _parse_taken_at(parsed)
-    return parsed, taken_at
+    raw_bytes = tiny.write_to_memory()
+    pil_tiny = Image.frombytes("RGB", (tiny.width, tiny.height), raw_bytes)
+    buf = io.BytesIO()
+    pil_tiny.save(buf, format="PNG")
+    buf.seek(0)
+    return blurhash.encode(buf, x_components=4, y_components=3)
 
 
-def _parse_taken_at(exif_dict: dict[str, Any]) -> datetime | None:
-    """Parse capture timestamp from common EXIF date fields."""
-    for key in EXIF_DATE_KEYS:
-        raw_date = exif_dict.get(key)
-        if not isinstance(raw_date, str):
-            continue
-        cleaned = raw_date.strip()
-        for fmt in EXIF_DATETIME_FORMATS:
-            try:
-                dt = datetime.strptime(cleaned, fmt)
-                return timezone.make_aware(dt, dt_timezone.utc)
-            except ValueError:
-                continue
-    return None
-
-
-def _prepare_image_for_webp(image: Image.Image) -> Image.Image:
-    """Convert image mode to RGB or RGBA so Pillow can encode WebP reliably."""
-    if image.mode in ("RGB", "RGBA"):
-        return image
-    if image.mode in ("LA", "PA") or (
-        image.mode == "P" and "transparency" in image.info
-    ):
-        return image.convert("RGBA")
-    return image.convert("RGB")
-
-
-def _save_webp_thumbnail(
-    source_image: Image.Image,
+def _save_webp_vips_from_file(
+    source_path: Path,
     dest_path: Path,
     max_dimension: int,
-    quality: int | None = None,
-) -> None:
-    """Create a WebP thumbnail constrained to max_dimension preserving aspect ratio."""
+    quality: int,
+) -> pyvips.Image:
+    """Stream-resize from disk using libvips shrink-on-load and write WebP."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    thumb = source_image.copy()
-    thumb.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
-    prepared = _prepare_image_for_webp(thumb)
-    webp_quality = quality if quality is not None else settings.THUMB_WEBP_QUALITY
-    prepared.save(dest_path, format="WEBP", quality=webp_quality, method=4)
+    thumb = pyvips.Image.thumbnail(
+        str(source_path),
+        max_dimension,
+        height=max_dimension,
+        size=pyvips.Size.DOWN,
+    )
+    thumb.webpsave(str(dest_path), Q=quality, strip=True)
+    return thumb
+
+
+def _save_webp_vips_from_buffer(
+    image_bytes: bytes,
+    dest_path: Path,
+    max_dimension: int,
+    quality: int,
+) -> pyvips.Image:
+    """Stream-resize from an embedded RAW JPEG preview buffer and write WebP."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    thumb = pyvips.Image.thumbnail_buffer(
+        image_bytes,
+        max_dimension,
+        height=max_dimension,
+        size=pyvips.Size.DOWN,
+    )
+    thumb.webpsave(str(dest_path), Q=quality, strip=True)
+    return thumb
+
+
+def _read_oriented_dimensions(
+    source_path: Path,
+    exif_data: dict[str, Any],
+    fallback_thumb: pyvips.Image,
+) -> tuple[int, int]:
+    """Read image dimensions without full pixel decode, accounting for EXIF orientation."""
+    try:
+        header = pyvips.Image.new_from_file(str(source_path), access="sequential")
+        w, h = int(header.width), int(header.height)
+        orientation = exif_data.get("Orientation")
+        if orientation in ROTATED_EXIF_ORIENTATIONS:
+            return h, w
+        return w, h
+    except Exception:
+        return int(fallback_thumb.width), int(fallback_thumb.height)
 
 
 def process_photo_media(photo_id: str, storage: StorageService | None = None) -> dict[str, Any]:
     """
-    Extract EXIF metadata, normalized dimensions, and 300px/1080px WebP thumbnails
-    for an existing Photo record.
+    Extract persistent EXIF metadata, compute BlurHash, and generate streaming
+    300px/1080px WebP thumbnails via libvips (pyvips) for an existing Photo.
     """
     from apps.gallery.models import Photo
 
@@ -124,20 +105,40 @@ def process_photo_media(photo_id: str, storage: StorageService | None = None) ->
 
     small_size = settings.THUMB_SMALL_SIZE
     large_size = settings.THUMB_LARGE_SIZE
+    webp_quality = settings.THUMB_WEBP_QUALITY
 
-    with Image.open(original_path) as img:
-        exif_data, taken_at = extract_exif_metadata(img)
-        oriented = ImageOps.exif_transpose(img)
-        width, height = oriented.size
+    exif_data, taken_at = read_exif_metadata(original_path)
 
-        thumb_300_rel = storage.get_thumb_relative_path(photo.sha256, small_size)
-        thumb_1080_rel = storage.get_thumb_relative_path(photo.sha256, large_size)
+    thumb_300_rel = storage.get_thumb_relative_path(photo.sha256, small_size)
+    thumb_1080_rel = storage.get_thumb_relative_path(photo.sha256, large_size)
+    thumb_300_abs = storage.resolve_path(thumb_300_rel)
+    thumb_1080_abs = storage.resolve_path(thumb_1080_rel)
 
-        _save_webp_thumbnail(oriented, storage.resolve_path(thumb_300_rel), small_size)
-        _save_webp_thumbnail(oriented, storage.resolve_path(thumb_1080_rel), large_size)
+    is_raw = original_path.suffix.lower() in RAW_IMAGE_EXTENSIONS
+    raw_preview = extract_raw_preview_bytes(original_path) if is_raw else None
+
+    if raw_preview is not None:
+        _save_webp_vips_from_buffer(
+            raw_preview, thumb_300_abs, small_size, webp_quality
+        )
+        thumb_1080 = _save_webp_vips_from_buffer(
+            raw_preview, thumb_1080_abs, large_size, webp_quality
+        )
+        width, height = _read_oriented_dimensions(original_path, exif_data, thumb_1080)
+    else:
+        _save_webp_vips_from_file(
+            original_path, thumb_300_abs, small_size, webp_quality
+        )
+        thumb_1080 = _save_webp_vips_from_file(
+            original_path, thumb_1080_abs, large_size, webp_quality
+        )
+        width, height = _read_oriented_dimensions(original_path, exif_data, thumb_1080)
+
+    computed_blurhash = _compute_blurhash_from_file(thumb_300_abs)
 
     photo.width = width
     photo.height = height
+    photo.blurhash = computed_blurhash
     photo.exif_data = exif_data
     photo.taken_at = taken_at
     photo.thumb_300_path = thumb_300_rel
@@ -148,6 +149,7 @@ def process_photo_media(photo_id: str, storage: StorageService | None = None) ->
         update_fields=[
             "width",
             "height",
+            "blurhash",
             "exif_data",
             "taken_at",
             "thumb_300_path",
@@ -161,6 +163,7 @@ def process_photo_media(photo_id: str, storage: StorageService | None = None) ->
         "photo_id": str(photo.id),
         "width": width,
         "height": height,
+        "blurhash": computed_blurhash,
         "thumb_300_path": thumb_300_rel,
         "thumb_1080_path": thumb_1080_rel,
     }

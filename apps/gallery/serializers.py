@@ -38,6 +38,7 @@ class PhotoSerializer(serializers.ModelSerializer):
     thumb_1080_url = serializers.SerializerMethodField()
     original_url = serializers.SerializerMethodField()
     download_url = serializers.SerializerMethodField()
+    similarity = serializers.SerializerMethodField()
 
     class Meta:
         model = Photo
@@ -49,6 +50,7 @@ class PhotoSerializer(serializers.ModelSerializer):
             "file_size",
             "width",
             "height",
+            "blurhash",
             "taken_at",
             "display_date",
             "exif_data",
@@ -63,8 +65,15 @@ class PhotoSerializer(serializers.ModelSerializer):
             "thumb_1080_url",
             "original_url",
             "download_url",
+            "similarity",
         ]
         read_only_fields = fields
+
+    def get_similarity(self, obj: Photo) -> float | None:
+        dist = getattr(obj, "semantic_distance", None)
+        if dist is None:
+            return None
+        return round(max(0.0, 1.0 - float(dist)), 4)
 
     def get_display_date(self, obj: Photo) -> str:
         dt = obj.taken_at or obj.created_at

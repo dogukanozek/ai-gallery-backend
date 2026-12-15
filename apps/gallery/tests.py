@@ -349,3 +349,124 @@ class GalleryManagementAndAlbumTests(TestCase):
 
             del_resp = self.client.delete(f"/api/gallery/albums/{album_id}/")
             self.assertEqual(del_resp.status_code, status.HTTP_204_NO_CONTENT)
+
+
+class Phase9OptimizationTests(TestCase):
+    """Tests for Phase 9 pyvips BlurHash, queue routing, and unified semantic+filter query."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.storage = StorageService(root=Path(self.temp_dir.name))
+        self.storage.ensure_base_dirs()
+
+    def test_pyvips_media_processing_generates_blurhash_and_api_returns_it(self):
+        img_bytes = _create_test_image_bytes(size=(1200, 800))
+        sha256 = hashlib.sha256(img_bytes).hexdigest()
+        rel_path = self.storage.get_original_relative_path(sha256, ".jpg")
+        abs_path = self.storage.resolve_path(rel_path)
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        abs_path.write_bytes(img_bytes)
+
+        photo = Photo.objects.create(
+            original_filename="vips_test.jpg",
+            file_path=rel_path,
+            sha256=sha256,
+            file_size=len(img_bytes),
+        )
+        result = process_photo_media(str(photo.id), storage=self.storage)
+        photo.refresh_from_db()
+
+        self.assertEqual(photo.media_status, Photo.MediaStatus.COMPLETED)
+        self.assertTrue(photo.blurhash)
+        self.assertGreaterEqual(len(photo.blurhash), 6)
+        self.assertEqual(result["blurhash"], photo.blurhash)
+
+        list_resp = self.client.get("/api/gallery/photos/")
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_resp.json()["results"][0]["blurhash"], photo.blurhash)
+
+    def test_celery_task_routes_isolate_ingest_and_ai_queues(self):
+        from django.conf import settings
+
+        routes = settings.CELERY_TASK_ROUTES
+        self.assertEqual(
+            routes["gallery.process_uploaded_photo"]["queue"], "ingest_fast"
+        )
+        self.assertEqual(routes["ai_pipeline.run_for_photo"]["queue"], "ai_inference")
+        self.assertEqual(routes["ai_pipeline.cluster_faces"]["queue"], "ai_inference")
+
+    def test_unified_photo_list_combines_semantic_filters_and_cursor_pagination(self):
+        from apps.ai_pipeline.interfaces import (
+            BaseSemanticEmbedder,
+            SemanticEmbeddingResult,
+        )
+        from apps.ai_pipeline.models import Face
+
+        vec_match = [1.0] + [0.0] * 511
+        vec_other = [0.0, 1.0] + [0.0] * 510
+
+        p1 = Photo.objects.create(
+            original_filename="match_1.jpg",
+            file_path="originals/aa/match_1.jpg",
+            sha256="a1" * 32,
+            has_text=True,
+            ocr_text="Receipt #1",
+            semantic_embedding=vec_match,
+        )
+        p2 = Photo.objects.create(
+            original_filename="match_2.jpg",
+            file_path="originals/bb/match_2.jpg",
+            sha256="b2" * 32,
+            has_text=True,
+            ocr_text="Receipt #2",
+            semantic_embedding=[0.95, 0.31] + [0.0] * 510,
+        )
+        # Missing face -> should be filtered out by has_faces=true
+        Photo.objects.create(
+            original_filename="no_face_match.jpg",
+            file_path="originals/cc/no_face.jpg",
+            sha256="c3" * 32,
+            has_text=True,
+            semantic_embedding=vec_match,
+        )
+        # Different vector -> should be filtered out by semantic similarity
+        p_diff = Photo.objects.create(
+            original_filename="diff.jpg",
+            file_path="originals/dd/diff.jpg",
+            sha256="d4" * 32,
+            has_text=True,
+            semantic_embedding=vec_other,
+        )
+        Face.objects.create(photo=p1, bbox={}, confidence=0.9)
+        Face.objects.create(photo=p2, bbox={}, confidence=0.9)
+        Face.objects.create(photo=p_diff, bbox={}, confidence=0.9)
+
+        class _QueryEmbedder(BaseSemanticEmbedder):
+            def embed_image(self, image_path: Path) -> SemanticEmbeddingResult:
+                return SemanticEmbeddingResult(vector=vec_match)
+
+            def embed_text(self, query: str) -> SemanticEmbeddingResult:
+                return SemanticEmbeddingResult(vector=vec_match)
+
+        with patch(
+            "apps.gallery.views.get_semantic_embedder",
+            return_value=_QueryEmbedder(),
+        ):
+            page1 = self.client.get(
+                "/api/gallery/photos/?semantic_query=receipt&has_text=true&has_faces=true&min_similarity=0.5&page_size=1"
+            )
+            self.assertEqual(page1.status_code, status.HTTP_200_OK)
+            d1 = page1.json()
+            self.assertEqual(len(d1["results"]), 1)
+            self.assertEqual(d1["results"][0]["id"], str(p1.id))
+            self.assertIsNotNone(d1["next"])
+
+            next_path = d1["next"].split("http://testserver")[-1]
+            page2 = self.client.get(next_path)
+            self.assertEqual(page2.status_code, status.HTTP_200_OK)
+            d2 = page2.json()
+            self.assertEqual(len(d2["results"]), 1)
+            self.assertEqual(d2["results"][0]["id"], str(p2.id))
+            self.assertIsNone(d2["next"])

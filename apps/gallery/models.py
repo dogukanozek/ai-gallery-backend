@@ -34,6 +34,7 @@ class Photo(models.Model):
     file_path = models.CharField(max_length=1024)
     thumb_300_path = models.CharField(max_length=1024, blank=True, default="")
     thumb_1080_path = models.CharField(max_length=1024, blank=True, default="")
+    blurhash = models.CharField(max_length=128, blank=True, default="")
     sha256 = models.CharField(max_length=64, unique=True, db_index=True)
     file_size = models.BigIntegerField(default=0)
     width = models.PositiveIntegerField(null=True, blank=True)

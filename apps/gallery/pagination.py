@@ -10,6 +10,8 @@ class PhotoCursorPagination(CursorPagination):
     ordering = ("-effective_date", "-id")
 
     def get_ordering(self, request, queryset, view):
+        if getattr(view, "_has_semantic_vector", False):
+            return ("semantic_distance", "id")
         sort = request.query_params.get("sort", "newest")
         if sort == "oldest":
             return ("effective_date", "id")

@@ -47,11 +47,28 @@ services:
       redis:
         condition: service_healthy
 
-  worker:
+  worker_ingest:
     build: .
-    container_name: ai_gallery_worker
-    command: celery -A config worker --loglevel=info --concurrency=${CELERY_WORKER_CONCURRENCY:-1} --max-tasks-per-child=50
+    container_name: ai_gallery_worker_ingest
+    command: celery -A config worker -Q ingest_fast,celery --loglevel=info --concurrency=${CELERY_INGEST_CONCURRENCY:-4}
     environment:
+      WORKER_ROLE: ingest
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker_ai:
+    build: .
+    container_name: ai_gallery_worker_ai
+    command: celery -A config worker -Q ai_inference --loglevel=info --concurrency=${CELERY_AI_CONCURRENCY:-1}
+    environment:
+      WORKER_ROLE: ai
       OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
       OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
     volumes:

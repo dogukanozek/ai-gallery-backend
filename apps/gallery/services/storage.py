@@ -7,6 +7,17 @@ from typing import Tuple
 from django.conf import settings
 from django.core.files.uploadedfile import UploadedFile
 
+RAW_IMAGE_EXTENSIONS = {
+    ".dng",
+    ".cr2",
+    ".cr3",
+    ".nef",
+    ".arw",
+    ".orf",
+    ".rw2",
+    ".raf",
+}
+
 SUPPORTED_IMAGE_EXTENSIONS = {
     ".jpg",
     ".jpeg",
@@ -16,7 +27,7 @@ SUPPORTED_IMAGE_EXTENSIONS = {
     ".bmp",
     ".tif",
     ".tiff",
-}
+} | RAW_IMAGE_EXTENSIONS
 
 
 class UnsupportedMediaError(ValueError):

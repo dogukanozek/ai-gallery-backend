@@ -283,15 +283,47 @@ class PhotoUploadView(APIView):
 
 
 class PhotoListView(generics.ListAPIView):
-    """Cursor-paginated gallery listing with date sorting, favorite, album, and filename filters."""
+    """
+    Unified cursor-paginated gallery endpoint combining semantic vector search,
+    face/person filters, OCR text filters, favorites, albums, and date sorting
+    in a single PostgreSQL query.
+    """
 
     serializer_class = PhotoSerializer
     pagination_class = PhotoCursorPagination
 
     def get_queryset(self):
+        self._has_semantic_vector = False
         qs = Photo.objects.annotate(
             effective_date=Coalesce("taken_at", "created_at")
         )
+
+        semantic_query = (
+            self.request.query_params.get("semantic_query")
+            or self.request.query_params.get("q")
+            or ""
+        ).strip()
+        if semantic_query:
+            embed_result = get_semantic_embedder().embed_text(semantic_query)
+            if not embed_result.vector:
+                return Photo.objects.none()
+            try:
+                min_similarity = float(
+                    self.request.query_params.get("min_similarity", 0.12)
+                )
+            except (TypeError, ValueError):
+                min_similarity = 0.12
+            max_distance = max(0.0, 1.0 - min_similarity)
+            self._has_semantic_vector = True
+            qs = (
+                qs.filter(semantic_embedding__isnull=False)
+                .annotate(
+                    semantic_distance=CosineDistance(
+                        "semantic_embedding", embed_result.vector
+                    )
+                )
+                .filter(semantic_distance__lte=max_distance)
+            )
 
         favorite_param = self.request.query_params.get("favorite")
         if favorite_param in ("true", "1", "yes"):

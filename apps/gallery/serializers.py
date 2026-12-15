@@ -1,3 +1,4 @@
+from django.conf import settings
 from rest_framework import serializers
 
 
@@ -10,7 +11,7 @@ class CheckHashesSerializer(serializers.Serializer):
             error_messages={"invalid": "Each hash must be a 64-character hex SHA-256 string."},
         ),
         allow_empty=True,
-        max_length=2000,
+        max_length=settings.HASH_CHECK_MAX_BATCH,
     )
 
     def validate_hashes(self, value: list[str]) -> list[str]:

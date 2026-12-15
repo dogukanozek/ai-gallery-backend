@@ -88,15 +88,22 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 LANGUAGE_CODE = "en-us"
-TIME_ZONE = "UTC"
+TIME_ZONE = os.getenv("DJANGO_TIME_ZONE", "UTC")
 USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# Local storage configuration
+# Upload & Media processing configuration
+DATA_UPLOAD_MAX_NUMBER_FILES = int(
+    os.getenv("DJANGO_DATA_UPLOAD_MAX_NUMBER_FILES", "200")
+)
 STORAGE_ROOT = Path(os.getenv("STORAGE_ROOT", str(BASE_DIR / "storage")))
+THUMB_SMALL_SIZE = int(os.getenv("THUMB_SMALL_SIZE", "300"))
+THUMB_LARGE_SIZE = int(os.getenv("THUMB_LARGE_SIZE", "1080"))
+THUMB_WEBP_QUALITY = int(os.getenv("THUMB_WEBP_QUALITY", "82"))
+HASH_CHECK_MAX_BATCH = int(os.getenv("HASH_CHECK_MAX_BATCH", "2000"))
 
 # CORS configuration
 CORS_ALLOWED_ORIGINS = _split_csv(

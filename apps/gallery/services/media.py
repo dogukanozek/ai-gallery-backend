@@ -2,6 +2,7 @@ from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 from typing import Any
 
+from django.conf import settings
 from django.utils import timezone
 from PIL import ExifTags, Image, ImageOps
 
@@ -99,14 +100,15 @@ def _save_webp_thumbnail(
     source_image: Image.Image,
     dest_path: Path,
     max_dimension: int,
-    quality: int = 82,
+    quality: int | None = None,
 ) -> None:
     """Create a WebP thumbnail constrained to max_dimension preserving aspect ratio."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     thumb = source_image.copy()
     thumb.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
     prepared = _prepare_image_for_webp(thumb)
-    prepared.save(dest_path, format="WEBP", quality=quality, method=4)
+    webp_quality = quality if quality is not None else settings.THUMB_WEBP_QUALITY
+    prepared.save(dest_path, format="WEBP", quality=webp_quality, method=4)
 
 
 def process_photo_media(photo_id: str, storage: StorageService | None = None) -> dict[str, Any]:
@@ -120,16 +122,19 @@ def process_photo_media(photo_id: str, storage: StorageService | None = None) ->
     photo = Photo.objects.get(id=photo_id)
     original_path = storage.resolve_path(photo.file_path)
 
+    small_size = settings.THUMB_SMALL_SIZE
+    large_size = settings.THUMB_LARGE_SIZE
+
     with Image.open(original_path) as img:
         exif_data, taken_at = extract_exif_metadata(img)
         oriented = ImageOps.exif_transpose(img)
         width, height = oriented.size
 
-        thumb_300_rel = storage.get_thumb_relative_path(photo.sha256, 300)
-        thumb_1080_rel = storage.get_thumb_relative_path(photo.sha256, 1080)
+        thumb_300_rel = storage.get_thumb_relative_path(photo.sha256, small_size)
+        thumb_1080_rel = storage.get_thumb_relative_path(photo.sha256, large_size)
 
-        _save_webp_thumbnail(oriented, storage.resolve_path(thumb_300_rel), 300)
-        _save_webp_thumbnail(oriented, storage.resolve_path(thumb_1080_rel), 1080)
+        _save_webp_thumbnail(oriented, storage.resolve_path(thumb_300_rel), small_size)
+        _save_webp_thumbnail(oriented, storage.resolve_path(thumb_1080_rel), large_size)
 
     photo.width = width
     photo.height = height

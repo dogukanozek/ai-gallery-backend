@@ -1,4 +1,5 @@
 import io
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +7,8 @@ import blurhash
 import pyvips
 from django.conf import settings
 from PIL import Image
+
+logging.getLogger("pyvips").setLevel(logging.WARNING)
 
 from apps.gallery.services.exif import (
     extract_raw_preview_bytes,
@@ -53,7 +56,7 @@ def _save_webp_vips_from_file(
         height=max_dimension,
         size=pyvips.Size.DOWN,
     )
-    thumb.webpsave(str(dest_path), Q=quality, strip=True)
+    thumb.webpsave(str(dest_path), Q=quality, keep=pyvips.ForeignKeep.NONE)
     return thumb
 
 
@@ -71,7 +74,7 @@ def _save_webp_vips_from_buffer(
         height=max_dimension,
         size=pyvips.Size.DOWN,
     )
-    thumb.webpsave(str(dest_path), Q=quality, strip=True)
+    thumb.webpsave(str(dest_path), Q=quality, keep=pyvips.ForeignKeep.NONE)
     return thumb
 
 

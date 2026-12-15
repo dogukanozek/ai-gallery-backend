@@ -6,6 +6,7 @@ from apps.gallery.views import (
     AlbumPhotosView,
     CheckHashesView,
     FaceCropView,
+    GalleryAIStatusView,
     HealthCheckView,
     PersonClusterDetailView,
     PersonClusterListView,
@@ -53,6 +54,11 @@ urlpatterns = [
         "gallery/photos/reprocess/",
         PhotoReprocessView.as_view(),
         name="photo-reprocess",
+    ),
+    path(
+        "gallery/ai-status/",
+        GalleryAIStatusView.as_view(),
+        name="gallery-ai-status",
     ),
     path(
         "gallery/photos/<uuid:photo_id>/",

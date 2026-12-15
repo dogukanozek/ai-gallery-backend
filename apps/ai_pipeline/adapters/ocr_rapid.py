@@ -21,12 +21,13 @@ class RapidOCRAnalyzer(BaseOCRAnalyzer):
         if self._engine is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._engine = RapidOCR()
+            self._engine = RapidOCR(rec_batch_num=16)
         return self._engine
 
     def extract_text(self, image_path: Path) -> OCRResult:
         engine = self._get_engine()
-        result, _ = engine(str(image_path))
+        # Images are already EXIF-oriented by pyvips, so skip the angle classifier
+        result, _ = engine(str(image_path), use_det=True, use_cls=False, use_rec=True)
         if not result:
             return OCRResult(has_text=False, text="")
 

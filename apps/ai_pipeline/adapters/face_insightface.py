@@ -25,6 +25,7 @@ class InsightFaceAnalyzer(BaseFaceAnalyzer):
             if min_confidence is not None
             else float(getattr(settings, "FACE_MIN_CONFIDENCE", 0.5))
         )
+        self.det_size = int(getattr(settings, "FACE_DET_SIZE", 480))
         self.model_root = str(
             getattr(settings, "INSIGHTFACE_HOME", settings.STORAGE_ROOT / "models" / "insightface")
         )
@@ -39,7 +40,7 @@ class InsightFaceAnalyzer(BaseFaceAnalyzer):
                 root=self.model_root,
                 providers=["CPUExecutionProvider"],
             )
-            app.prepare(ctx_id=-1, det_size=(640, 640))
+            app.prepare(ctx_id=-1, det_size=(self.det_size, self.det_size))
             self._app = app
         return self._app
 

@@ -121,6 +121,7 @@ AI_FACE_ADAPTER = os.getenv(
 )
 FACE_MODEL_NAME = os.getenv("FACE_MODEL_NAME", "buffalo_sc")
 FACE_MIN_CONFIDENCE = float(os.getenv("FACE_MIN_CONFIDENCE", "0.5"))
+FACE_DET_SIZE = int(os.getenv("FACE_DET_SIZE", "480"))
 FACE_CLUSTER_DISTANCE_THRESHOLD = float(
     os.getenv("FACE_CLUSTER_DISTANCE_THRESHOLD", "0.45")
 )

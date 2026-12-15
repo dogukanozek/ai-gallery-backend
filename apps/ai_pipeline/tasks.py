@@ -1,6 +1,8 @@
 import logging
 
+import redis
 from celery import shared_task
+from django.conf import settings
 
 from apps.ai_pipeline.clustering import assign_unclustered_faces
 from apps.ai_pipeline.services import process_photo_ai
@@ -18,7 +20,20 @@ def ping_worker() -> str:
 @shared_task(name="ai_pipeline.cluster_faces")
 def cluster_faces_task() -> dict[str, int]:
     """Group newly detected unclustered faces into PersonCluster records."""
-    return assign_unclustered_faces()
+    try:
+        client = redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=2)
+        lock = client.lock("ai_pipeline:cluster_faces_lock", timeout=120, blocking_timeout=0)
+        if not lock.acquire(blocking=False):
+            return {"total_processed": 0, "assigned_existing": 0, "created_clusters": 0, "skipped": 1}
+        try:
+            return assign_unclustered_faces()
+        finally:
+            try:
+                lock.release()
+            except Exception:
+                pass
+    except Exception:
+        return assign_unclustered_faces()
 
 
 @shared_task(name="ai_pipeline.run_for_photo", bind=True, max_retries=1)

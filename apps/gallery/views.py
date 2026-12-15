@@ -918,3 +918,26 @@ class SimilarFramesView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class GalleryAIStatusView(APIView):
+    """Return aggregate background media and AI processing counts for live UI progress."""
+
+    def get(self, request):
+        counts = Photo.objects.aggregate(
+            total=Count("id"),
+            media_pending=Count(
+                "id",
+                filter=Q(
+                    media_status__in=[
+                        Photo.MediaStatus.PENDING,
+                        Photo.MediaStatus.PROCESSING,
+                    ]
+                ),
+            ),
+            pending=Count("id", filter=Q(ai_status=Photo.AIStatus.PENDING)),
+            processing=Count("id", filter=Q(ai_status=Photo.AIStatus.PROCESSING)),
+            completed=Count("id", filter=Q(ai_status=Photo.AIStatus.COMPLETED)),
+            failed=Count("id", filter=Q(ai_status=Photo.AIStatus.FAILED)),
+        )
+        return Response(counts, status=status.HTTP_200_OK)

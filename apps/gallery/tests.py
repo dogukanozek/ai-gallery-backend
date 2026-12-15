@@ -470,3 +470,23 @@ class Phase9OptimizationTests(TestCase):
             self.assertEqual(len(d2["results"]), 1)
             self.assertEqual(d2["results"][0]["id"], str(p2.id))
             self.assertIsNone(d2["next"])
+
+    def test_gallery_ai_status_endpoint_returns_aggregate_counts(self):
+        Photo.objects.create(
+            original_filename="p1.jpg",
+            file_path="originals/aa/p1.jpg",
+            sha256="e1" * 32,
+            ai_status=Photo.AIStatus.PENDING,
+        )
+        Photo.objects.create(
+            original_filename="p2.jpg",
+            file_path="originals/bb/p2.jpg",
+            sha256="e2" * 32,
+            ai_status=Photo.AIStatus.COMPLETED,
+        )
+        resp = self.client.get("/api/gallery/ai-status/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = resp.json()
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["pending"], 1)
+        self.assertEqual(data["completed"], 1)

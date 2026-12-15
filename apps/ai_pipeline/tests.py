@@ -438,3 +438,49 @@ class SemanticSearchAndSimilarFramesTests(TestCase):
         self.assertEqual(data["group_count"], 1)
         group_ids = [p["id"] for p in data["groups"][0]["photos"]]
         self.assertEqual(group_ids, [str(p1.id), str(p2.id)])
+
+
+    def test_rename_to_existing_name_auto_merges_and_has_faces_filter(self):
+        from apps.ai_pipeline.models import PersonCluster
+
+        p_face_1 = Photo.objects.create(
+            original_filename="face_1.jpg",
+            file_path="originals/66/face_1.jpg",
+            sha256="6" * 64,
+        )
+        p_face_2 = Photo.objects.create(
+            original_filename="face_2.jpg",
+            file_path="originals/77/face_2.jpg",
+            sha256="7" * 64,
+        )
+        Photo.objects.create(
+            original_filename="no_face.jpg",
+            file_path="originals/88/no_face.jpg",
+            sha256="8" * 64,
+        )
+
+        c1 = PersonCluster.objects.create(name="Alice")
+        c2 = PersonCluster.objects.create(name=None)
+        f1 = Face.objects.create(photo=p_face_1, bbox={}, confidence=0.9, cluster=c1)
+        f2 = Face.objects.create(photo=p_face_2, bbox={}, confidence=0.9, cluster=c2)
+        c1.cover_face = f1
+        c1.save(update_fields=["cover_face"])
+        c2.cover_face = f2
+        c2.save(update_fields=["cover_face"])
+
+        # Renaming c2 to "alice" (case-insensitive match) should auto-merge into c1
+        resp = self.client.patch(
+            f"/api/gallery/people/{c2.id}/",
+            data={"name": "alice"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.json()["id"], str(c1.id))
+        self.assertEqual(resp.json()["photo_count"], 2)
+        self.assertEqual(PersonCluster.objects.count(), 1)
+
+        # ?has_faces=true should return only p_face_1 and p_face_2
+        faces_resp = self.client.get("/api/gallery/photos/?has_faces=true")
+        self.assertEqual(faces_resp.status_code, status.HTTP_200_OK)
+        returned_ids = {item["id"] for item in faces_resp.json()["results"]}
+        self.assertEqual(returned_ids, {str(p_face_1.id), str(p_face_2.id)})

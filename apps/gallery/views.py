@@ -313,6 +313,12 @@ class PhotoListView(generics.ListAPIView):
         elif has_text_param in ("false", "0", "no"):
             qs = qs.filter(has_text=False)
 
+        has_faces_param = self.request.query_params.get("has_faces")
+        if has_faces_param in ("true", "1", "yes"):
+            qs = qs.filter(faces__isnull=False).distinct()
+        elif has_faces_param in ("false", "0", "no"):
+            qs = qs.filter(faces__isnull=True)
+
         ocr_query = (self.request.query_params.get("ocr_query") or "").strip()
         if ocr_query:
             qs = qs.filter(ocr_text__icontains=ocr_query)
@@ -623,6 +629,28 @@ class PersonClusterDetailView(APIView):
         cluster = get_object_or_404(PersonCluster, id=cluster_id)
         serializer = PersonClusterSerializer(cluster, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+
+        new_name = (serializer.validated_data.get("name") or "").strip()
+        if "name" in serializer.validated_data and new_name:
+            existing_target = (
+                PersonCluster.objects.filter(name__iexact=new_name)
+                .exclude(id=cluster.id)
+                .first()
+            )
+            if existing_target is not None:
+                merged = merge_person_clusters(
+                    target_cluster_id=str(existing_target.id),
+                    source_cluster_ids=[str(cluster.id)],
+                )
+                updated = PersonCluster.objects.annotate(
+                    face_count=Count("faces", distinct=True),
+                    photo_count=Count("faces__photo", distinct=True),
+                ).get(id=merged.id)
+                return Response(
+                    PersonClusterSerializer(updated).data,
+                    status=status.HTTP_200_OK,
+                )
+
         serializer.save()
         updated = PersonCluster.objects.annotate(
             face_count=Count("faces", distinct=True),

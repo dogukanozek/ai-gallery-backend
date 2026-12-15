@@ -1,5 +1,6 @@
 from typing import Any
 
+from django.conf import settings
 from django.db import transaction
 
 from apps.ai_pipeline.models import Face
@@ -36,14 +37,27 @@ def process_photo_ai(
     if not image_path.exists():
         raise FileNotFoundError(f"Source image not found for photo {photo_id}")
 
-    ocr_result = get_ocr_analyzer().extract_text(image_path)
-    face_results = get_face_analyzer().detect_and_embed(image_path)
-    embedding_result = get_semantic_embedder().embed_image(image_path)
+    ocr_result = (
+        get_ocr_analyzer().extract_text(image_path)
+        if getattr(settings, "AI_ENABLE_OCR", True)
+        else None
+    )
+    face_results = (
+        get_face_analyzer().detect_and_embed(image_path)
+        if getattr(settings, "AI_ENABLE_FACES", True)
+        else []
+    )
+    embedding_result = (
+        get_semantic_embedder().embed_image(image_path)
+        if getattr(settings, "AI_ENABLE_SEMANTIC", True)
+        else None
+    )
 
     with transaction.atomic():
-        photo.has_text = bool(ocr_result.has_text)
-        photo.ocr_text = ocr_result.text or ""
-        if embedding_result.vector:
+        if ocr_result is not None:
+            photo.has_text = bool(ocr_result.has_text)
+            photo.ocr_text = ocr_result.text or ""
+        if embedding_result is not None and embedding_result.vector:
             photo.semantic_embedding = embedding_result.vector
 
         photo.ai_status = Photo.AIStatus.COMPLETED
@@ -59,23 +73,24 @@ def process_photo_ai(
         )
 
         # Replace previously extracted faces for idempotent reprocessing
-        Face.objects.filter(photo=photo).delete()
-        if face_results:
-            Face.objects.bulk_create(
-                [
-                    Face(
-                        photo=photo,
-                        bbox=item.bbox,
-                        embedding=item.embedding or None,
-                        confidence=item.confidence,
-                    )
-                    for item in face_results
-                ]
-            )
+        if getattr(settings, "AI_ENABLE_FACES", True):
+            Face.objects.filter(photo=photo).delete()
+            if face_results:
+                Face.objects.bulk_create(
+                    [
+                        Face(
+                            photo=photo,
+                            bbox=item.bbox,
+                            embedding=item.embedding or None,
+                            confidence=item.confidence,
+                        )
+                        for item in face_results
+                    ]
+                )
 
     return {
         "photo_id": str(photo.id),
         "has_text": photo.has_text,
         "faces_detected": len(face_results),
-        "has_embedding": bool(embedding_result.vector),
+        "has_embedding": bool(embedding_result and embedding_result.vector),
     }

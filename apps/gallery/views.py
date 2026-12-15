@@ -748,8 +748,29 @@ class PhotoSemanticSearchView(APIView):
         )
 
 
+def _compute_dhash_bits(image_path: Path) -> int | None:
+    """Compute a 64-bit difference hash (dHash) for fast perceptual similarity."""
+    if not image_path.exists():
+        return None
+    with Image.open(image_path) as img:
+        gray = ImageOps.exif_transpose(img).convert("L").resize(
+            (9, 8), Image.Resampling.LANCZOS
+        )
+        pixels = list(gray.getdata())
+    bits = 0
+    for row in range(8):
+        offset = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+    return bits
+
+
+def _dhash_similarity(h1: int, h2: int) -> float:
+    return 1.0 - ((h1 ^ h2).bit_count() / 64.0)
+
+
 class SimilarFramesView(APIView):
-    """Group consecutive shots with high semantic cosine similarity for cleanup."""
+    """Group consecutive shots with high similarity (CLIP cosine or fast dHash fallback)."""
 
     def get(self, request):
         import numpy as np
@@ -763,30 +784,49 @@ class SimilarFramesView(APIView):
             threshold = default_threshold
         threshold = max(0.5, min(0.999, threshold))
 
-        photos = list(
-            Photo.objects.filter(semantic_embedding__isnull=False)
-            .annotate(effective_date=Coalesce("taken_at", "created_at"))
+        all_photos = list(
+            Photo.objects.annotate(effective_date=Coalesce("taken_at", "created_at"))
             .order_by("effective_date", "id")
         )
 
-        if len(photos) < 2:
-            return Response(
-                {"threshold": threshold, "group_count": 0, "groups": []},
-                status=status.HTTP_200_OK,
-            )
+        # Prefer CLIP embeddings when available; otherwise use fast 64-bit dHash on 300px thumbs
+        embedded_photos = [p for p in all_photos if p.semantic_embedding is not None]
+        if len(embedded_photos) >= 2:
+            photos = embedded_photos
+            vectors = []
+            for photo in photos:
+                vec = np.asarray(photo.semantic_embedding, dtype=np.float32)
+                norm = float(np.linalg.norm(vec))
+                vectors.append(vec / norm if norm > 0 else vec)
 
-        vectors = []
-        for photo in photos:
-            vec = np.asarray(photo.semantic_embedding, dtype=np.float32)
-            norm = float(np.linalg.norm(vec))
-            vectors.append(vec / norm if norm > 0 else vec)
+            def similarity_fn(i: int, j: int) -> float:
+                return float(np.dot(vectors[i], vectors[j]))
+        else:
+            storage = StorageService()
+            photos = []
+            hashes: list[int] = []
+            for photo in all_photos:
+                rel = photo.thumb_300_path or photo.file_path
+                h = _compute_dhash_bits(storage.resolve_path(rel))
+                if h is not None:
+                    photos.append(photo)
+                    hashes.append(h)
+
+            if len(photos) < 2:
+                return Response(
+                    {"threshold": threshold, "group_count": 0, "groups": []},
+                    status=status.HTTP_200_OK,
+                )
+
+            def similarity_fn(i: int, j: int) -> float:
+                return _dhash_similarity(hashes[i], hashes[j])
 
         groups_raw: list[tuple[list[Photo], list[float]]] = []
         current_group: list[Photo] = [photos[0]]
         current_sims: list[float] = []
 
         for idx in range(1, len(photos)):
-            sim = float(np.dot(vectors[idx - 1], vectors[idx]))
+            sim = similarity_fn(idx - 1, idx)
             if sim >= threshold:
                 current_group.append(photos[idx])
                 current_sims.append(sim)

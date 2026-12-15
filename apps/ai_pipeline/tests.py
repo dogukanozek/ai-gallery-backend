@@ -100,6 +100,11 @@ class AIPipelineTests(TestCase):
     def test_process_photo_ai_persists_ocr_faces_and_embedding(self):
         photo = self._make_photo()
         with (
+            override_settings(
+                AI_ENABLE_OCR=True,
+                AI_ENABLE_FACES=True,
+                AI_ENABLE_SEMANTIC=True,
+            ),
             patch("apps.ai_pipeline.services.get_ocr_analyzer", return_value=_FakeOCR()),
             patch("apps.ai_pipeline.services.get_face_analyzer", return_value=_FakeFace()),
             patch(

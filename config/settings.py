@@ -106,7 +106,15 @@ THUMB_LARGE_SIZE = int(os.getenv("THUMB_LARGE_SIZE", "1080"))
 THUMB_WEBP_QUALITY = int(os.getenv("THUMB_WEBP_QUALITY", "82"))
 HASH_CHECK_MAX_BATCH = int(os.getenv("HASH_CHECK_MAX_BATCH", "2000"))
 
-# Pluggable AI adapter configuration
+# Pluggable AI adapter configuration & resource limits
+AI_ENABLE_OCR = os.getenv("AI_ENABLE_OCR", "True").lower() in ("1", "true", "yes")
+AI_ENABLE_FACES = os.getenv("AI_ENABLE_FACES", "True").lower() in ("1", "true", "yes")
+AI_ENABLE_SEMANTIC = os.getenv("AI_ENABLE_SEMANTIC", "False").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 AI_FACE_ADAPTER = os.getenv(
     "AI_FACE_ADAPTER",
     "apps.ai_pipeline.adapters.face_insightface.InsightFaceAnalyzer",

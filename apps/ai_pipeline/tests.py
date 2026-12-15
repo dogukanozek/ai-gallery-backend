@@ -495,3 +495,43 @@ class SemanticSearchAndSimilarFramesTests(TestCase):
         self.assertEqual(faces_resp.status_code, status.HTTP_200_OK)
         returned_ids = {item["id"] for item in faces_resp.json()["results"]}
         self.assertEqual(returned_ids, {str(p_face_1.id), str(p_face_2.id)})
+
+    def test_recluster_preserves_named_clusters_and_merges_unnamed(self):
+        from apps.ai_pipeline.models import PersonCluster
+
+        # Two faces with cosine distance ~0.55 (within 0.58 threshold)
+        # vec1 = [1, 0, ...], vec2 = [0.45, 0.893, ...] -> dot = 0.45 -> dist = 0.55
+        vec1 = [1.0, 0.0] + [0.0] * 510
+        vec2 = [0.45, 0.893] + [0.0] * 510
+
+        p1 = Photo.objects.create(
+            original_filename="named.jpg",
+            file_path="originals/91/named.jpg",
+            sha256="91" * 32,
+        )
+        p2 = Photo.objects.create(
+            original_filename="unnamed.jpg",
+            file_path="originals/92/unnamed.jpg",
+            sha256="92" * 32,
+        )
+
+        named_cluster = PersonCluster.objects.create(name="Bob")
+        unnamed_cluster = PersonCluster.objects.create(name=None)
+        f1 = Face.objects.create(
+            photo=p1, bbox={}, embedding=vec1, confidence=0.9, cluster=named_cluster
+        )
+        f2 = Face.objects.create(
+            photo=p2, bbox={}, embedding=vec2, confidence=0.9, cluster=unnamed_cluster
+        )
+        named_cluster.cover_face = f1
+        named_cluster.save(update_fields=["cover_face"])
+        unnamed_cluster.cover_face = f2
+        unnamed_cluster.save(update_fields=["cover_face"])
+
+        resp = self.client.post("/api/gallery/people/recluster/", data={}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.json()["threshold"], 0.58)
+        self.assertEqual(resp.json()["assigned_existing"], 1)
+        self.assertEqual(PersonCluster.objects.count(), 1)
+        f2.refresh_from_db()
+        self.assertEqual(f2.cluster_id, named_cluster.id)

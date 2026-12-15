@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from pgvector.django import CosineDistance
 
 from apps.ai_pipeline.models import Face, PersonCluster
@@ -90,3 +91,33 @@ def merge_person_clusters(
         PersonCluster.objects.filter(id__in=source_ids).delete()
 
     return target
+
+
+def recluster_all_faces(
+    distance_threshold: float | None = None,
+    reset_all: bool = False,
+) -> dict[str, int | float]:
+    """
+    Re-cluster faces using the configured cosine distance threshold.
+    By default, named PersonClusters are preserved so unnamed faces can merge
+    into them without losing user labels.
+    """
+    threshold = (
+        distance_threshold
+        if distance_threshold is not None
+        else float(getattr(settings, "FACE_CLUSTER_DISTANCE_THRESHOLD", 0.58))
+    )
+
+    with transaction.atomic():
+        if reset_all:
+            Face.objects.update(cluster=None)
+            PersonCluster.objects.all().delete()
+        else:
+            named_filter = Q(name__isnull=False) & ~Q(name="")
+            unnamed_clusters = PersonCluster.objects.exclude(named_filter)
+            Face.objects.filter(cluster__in=unnamed_clusters).update(cluster=None)
+            unnamed_clusters.delete()
+
+    summary = assign_unclustered_faces(distance_threshold=threshold)
+    summary["threshold"] = threshold
+    return summary

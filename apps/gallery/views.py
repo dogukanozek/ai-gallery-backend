@@ -19,7 +19,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.ai_pipeline.clustering import merge_person_clusters
+from apps.ai_pipeline.clustering import merge_person_clusters, recluster_all_faces
 from apps.ai_pipeline.models import Face, PersonCluster
 from apps.ai_pipeline.registry import get_semantic_embedder
 from apps.ai_pipeline.tasks import run_faces_for_photo, run_ocr_for_photo
@@ -951,3 +951,26 @@ class GalleryAIStatusView(APIView):
             failed=Count("id", filter=Q(ai_status=Photo.AIStatus.FAILED)),
         )
         return Response(counts, status=status.HTTP_200_OK)
+
+
+class PersonClusterReclusterView(APIView):
+    """Re-cluster faces at the configured or provided distance threshold."""
+
+    def post(self, request):
+        raw_threshold = request.data.get("threshold")
+        threshold = None
+        if raw_threshold is not None:
+            try:
+                threshold = max(0.2, min(0.9, float(raw_threshold)))
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "Invalid threshold value."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        reset_all = bool(request.data.get("reset_all", False))
+        summary = recluster_all_faces(
+            distance_threshold=threshold,
+            reset_all=reset_all,
+        )
+        return Response(summary, status=status.HTTP_200_OK)

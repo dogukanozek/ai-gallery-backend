@@ -11,6 +11,7 @@ from apps.gallery.views import (
     PersonClusterDetailView,
     PersonClusterListView,
     PersonClusterMergeView,
+    PersonClusterReclusterView,
     PhotoBulkDeleteView,
     PhotoBulkFavoriteView,
     PhotoDetailView,
@@ -91,6 +92,11 @@ urlpatterns = [
         "gallery/people/merge/",
         PersonClusterMergeView.as_view(),
         name="person-merge",
+    ),
+    path(
+        "gallery/people/recluster/",
+        PersonClusterReclusterView.as_view(),
+        name="person-recluster",
     ),
     path(
         "gallery/people/<uuid:cluster_id>/",

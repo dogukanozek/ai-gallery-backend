@@ -28,9 +28,9 @@ class AlbumCursorPagination(CursorPagination):
 
 
 class PersonCursorPagination(CursorPagination):
-    """Cursor-based pagination for detected person clusters."""
+    """Cursor-based pagination for detected person clusters, most frequent first."""
 
     page_size = 60
     page_size_query_param = "page_size"
     max_page_size = 200
-    ordering = ("-created_at", "-id")
+    ordering = ("-photo_count", "-created_at", "-id")

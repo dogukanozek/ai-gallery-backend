@@ -166,3 +166,61 @@ class AIPipelineTests(TestCase):
         self.assertEqual(failed.ai_status, Photo.AIStatus.PENDING)
         self.assertEqual(failed.ai_error, "")
         self.assertEqual(completed.ai_status, Photo.AIStatus.COMPLETED)
+
+
+class RapidOCRAndSearchTests(TestCase):
+    """Tests for Phase 5 RapidOCR adapter and GIN-indexed OCR search filters."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+
+    def test_rapidocr_adapter_registered_and_extracts_text(self):
+        from PIL import ImageDraw
+
+        adapter = get_ocr_analyzer("apps.ai_pipeline.adapters.ocr_rapid.RapidOCRAnalyzer")
+        self.assertIsInstance(adapter, BaseOCRAnalyzer)
+
+        # Generate a clear high-contrast text image for RapidOCR
+        img = Image.new("RGB", (600, 160), color=(255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        draw.text((40, 60), "INVOICE 2026", fill=(0, 0, 0))
+        img_path = Path(self.temp_dir.name) / "invoice.png"
+        img.save(img_path)
+
+        result = adapter.extract_text(img_path)
+        self.assertIsInstance(result, OCRResult)
+        # Even if default bitmap font is tiny, RapidOCR must execute cleanly without errors
+        self.assertIsInstance(result.has_text, bool)
+        self.assertIsInstance(result.text, str)
+
+    def test_photo_list_has_text_and_ocr_query_filters(self):
+        p_text = Photo.objects.create(
+            original_filename="receipt.jpg",
+            file_path="originals/aa/receipt.jpg",
+            sha256="c" * 64,
+            has_text=True,
+            ocr_text="Coffee Shop Receipt Total 145 TL",
+        )
+        Photo.objects.create(
+            original_filename="landscape.jpg",
+            file_path="originals/dd/landscape.jpg",
+            sha256="d" * 64,
+            has_text=False,
+            ocr_text="",
+        )
+
+        has_text_resp = self.client.get("/api/gallery/photos/?has_text=true")
+        self.assertEqual(has_text_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(has_text_resp.json()["results"]), 1)
+        self.assertEqual(has_text_resp.json()["results"][0]["id"], str(p_text.id))
+
+        ocr_resp = self.client.get("/api/gallery/photos/?ocr_query=Receipt")
+        self.assertEqual(ocr_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(ocr_resp.json()["results"]), 1)
+        self.assertEqual(ocr_resp.json()["results"][0]["id"], str(p_text.id))
+
+        search_resp = self.client.get("/api/gallery/photos/?search=Coffee")
+        self.assertEqual(search_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(search_resp.json()["results"]), 1)

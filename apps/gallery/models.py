@@ -1,6 +1,7 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 from pgvector.django import VectorField
 
@@ -63,6 +64,11 @@ class Photo(models.Model):
         ordering = ["-taken_at", "-created_at"]
         indexes = [
             models.Index(fields=["-taken_at", "-created_at"]),
+            GinIndex(
+                fields=["ocr_text"],
+                name="photo_ocr_trgm_gin_idx",
+                opclasses=["gin_trgm_ops"],
+            ),
         ]
 
     def __str__(self) -> str:

@@ -29,6 +29,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "django.contrib.postgres",
     # Third-party apps
     "rest_framework",
     "corsheaders",
@@ -112,8 +113,9 @@ AI_FACE_ADAPTER = os.getenv(
 )
 AI_OCR_ADAPTER = os.getenv(
     "AI_OCR_ADAPTER",
-    "apps.ai_pipeline.adapters.null.NullOCRAnalyzer",
+    "apps.ai_pipeline.adapters.ocr_rapid.RapidOCRAnalyzer",
 )
+OCR_MIN_CONFIDENCE = float(os.getenv("OCR_MIN_CONFIDENCE", "0.5"))
 AI_EMBEDDER_ADAPTER = os.getenv(
     "AI_EMBEDDER_ADAPTER",
     "apps.ai_pipeline.adapters.null.NullSemanticEmbedder",

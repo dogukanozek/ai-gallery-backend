@@ -291,7 +291,18 @@ class PhotoListView(generics.ListAPIView):
             qs = qs.filter(
                 Q(original_filename__icontains=search_param)
                 | Q(relative_source_path__icontains=search_param)
+                | Q(ocr_text__icontains=search_param)
             )
+
+        has_text_param = self.request.query_params.get("has_text")
+        if has_text_param in ("true", "1", "yes"):
+            qs = qs.filter(has_text=True)
+        elif has_text_param in ("false", "0", "no"):
+            qs = qs.filter(has_text=False)
+
+        ocr_query = (self.request.query_params.get("ocr_query") or "").strip()
+        if ocr_query:
+            qs = qs.filter(ocr_text__icontains=ocr_query)
 
         album_id = (self.request.query_params.get("album") or "").strip()
         if album_id:

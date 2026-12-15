@@ -491,3 +491,42 @@ class Phase9OptimizationTests(TestCase):
         self.assertEqual(data["total"], 2)
         self.assertEqual(data["pending"], 1)
         self.assertEqual(data["completed"], 1)
+
+    def test_upload_mini_batch_handles_mixed_valid_duplicate_and_invalid(self):
+        with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
+            img_1 = _create_test_image_bytes(size=(500, 400))
+            img_2 = _create_test_image_bytes(size=(600, 400))
+
+            # Pre-seed img_1 as already existing
+            existing_hash = hashlib.sha256(img_1).hexdigest()
+            Photo.objects.create(
+                original_filename="already.jpg",
+                file_path=f"originals/aa/{existing_hash}.jpg",
+                sha256=existing_hash,
+                file_size=len(img_1),
+            )
+
+            f_dup = SimpleUploadedFile("dup.jpg", img_1, content_type="image/jpeg")
+            f_new = SimpleUploadedFile("fresh.jpg", img_2, content_type="image/jpeg")
+            f_bad = SimpleUploadedFile("bad.txt", b"not an image", content_type="text/plain")
+
+            with patch("apps.gallery.views.process_uploaded_photo.delay") as mock_delay:
+                with self.captureOnCommitCallbacks(execute=True):
+                    resp = self.client.post(
+                        "/api/gallery/upload/",
+                        data={
+                            "files": [f_dup, f_new, f_bad],
+                            "relative_paths": ["A/dup.jpg", "B/fresh.jpg", "C/bad.txt"],
+                        },
+                        format="multipart",
+                    )
+
+            self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
+            payload = resp.json()
+            self.assertEqual(len(payload["skipped"]), 1)
+            self.assertEqual(len(payload["accepted"]), 1)
+            self.assertEqual(len(payload["errors"]), 1)
+            self.assertEqual(
+                payload["accepted"][0]["relative_source_path"], "B/fresh.jpg"
+            )
+            mock_delay.assert_called_once()

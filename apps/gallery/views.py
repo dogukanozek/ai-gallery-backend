@@ -1,5 +1,7 @@
+import io
 import logging
 import mimetypes
+import uuid
 from pathlib import Path
 
 import redis
@@ -7,17 +9,24 @@ from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Q
 from django.db.models.functions import Coalesce
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from PIL import Image, ImageOps
 from rest_framework import generics, status
 from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.ai_pipeline.clustering import merge_person_clusters
+from apps.ai_pipeline.models import Face, PersonCluster
 from apps.ai_pipeline.tasks import run_ai_pipeline_for_photo
 from apps.gallery.models import Album, Photo
-from apps.gallery.pagination import AlbumCursorPagination, PhotoCursorPagination
+from apps.gallery.pagination import (
+    AlbumCursorPagination,
+    PersonCursorPagination,
+    PhotoCursorPagination,
+)
 from apps.gallery.serializers import (
     AlbumCreateSerializer,
     AlbumPhotosActionSerializer,
@@ -25,6 +34,8 @@ from apps.gallery.serializers import (
     BulkFavoriteSerializer,
     BulkPhotoIdsSerializer,
     CheckHashesSerializer,
+    PersonClusterMergeSerializer,
+    PersonClusterSerializer,
     PhotoReprocessSerializer,
     PhotoSerializer,
     PhotoUpdateSerializer,
@@ -312,6 +323,26 @@ class PhotoListView(generics.ListAPIView):
         if ai_status_param in Photo.AIStatus.values:
             qs = qs.filter(ai_status=ai_status_param)
 
+        persons_param = (self.request.query_params.get("persons") or "").strip()
+        if persons_param:
+            person_ids = []
+            for raw_id in persons_param.split(","):
+                cleaned = raw_id.strip()
+                if not cleaned:
+                    continue
+                try:
+                    person_ids.append(uuid.UUID(cleaned))
+                except ValueError:
+                    continue
+            if person_ids:
+                qs = qs.filter(faces__cluster_id__in=person_ids).annotate(
+                    matched_person_count=Count(
+                        "faces__cluster_id",
+                        filter=Q(faces__cluster_id__in=person_ids),
+                        distinct=True,
+                    )
+                ).filter(matched_person_count=len(set(person_ids)))
+
         return qs
 
 
@@ -555,3 +586,113 @@ class PhotoReprocessView(APIView):
             {"queued_count": len(target_ids), "photo_ids": target_ids},
             status=status.HTTP_202_ACCEPTED,
         )
+
+
+class PersonClusterListView(generics.ListAPIView):
+    """Cursor-paginated listing of detected people with photo and face counts."""
+
+    serializer_class = PersonClusterSerializer
+    pagination_class = PersonCursorPagination
+
+    def get_queryset(self):
+        return (
+            PersonCluster.objects.annotate(
+                face_count=Count("faces", distinct=True),
+                photo_count=Count("faces__photo", distinct=True),
+            )
+            .filter(face_count__gt=0)
+        )
+
+
+class PersonClusterDetailView(APIView):
+    """Retrieve or rename a PersonCluster."""
+
+    def get(self, request, cluster_id):
+        cluster = get_object_or_404(
+            PersonCluster.objects.annotate(
+                face_count=Count("faces", distinct=True),
+                photo_count=Count("faces__photo", distinct=True),
+            ),
+            id=cluster_id,
+        )
+        return Response(PersonClusterSerializer(cluster).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, cluster_id):
+        cluster = get_object_or_404(PersonCluster, id=cluster_id)
+        serializer = PersonClusterSerializer(cluster, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        updated = PersonCluster.objects.annotate(
+            face_count=Count("faces", distinct=True),
+            photo_count=Count("faces__photo", distinct=True),
+        ).get(id=cluster.id)
+        return Response(PersonClusterSerializer(updated).data, status=status.HTTP_200_OK)
+
+
+class PersonClusterMergeView(APIView):
+    """Merge multiple PersonClusters into a single target PersonCluster."""
+
+    def post(self, request):
+        serializer = PersonClusterMergeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        target_id = str(serializer.validated_data["target_cluster_id"])
+        source_ids = [str(s) for s in serializer.validated_data["source_cluster_ids"]]
+
+        get_object_or_404(PersonCluster, id=target_id)
+        merged = merge_person_clusters(target_id, source_ids)
+        updated = PersonCluster.objects.annotate(
+            face_count=Count("faces", distinct=True),
+            photo_count=Count("faces__photo", distinct=True),
+        ).get(id=merged.id)
+        return Response(PersonClusterSerializer(updated).data, status=status.HTTP_200_OK)
+
+
+class FaceCropView(APIView):
+    """Serve a padded 180x180 WebP crop for a detected Face."""
+
+    def get(self, request, face_id):
+        face = get_object_or_404(Face.objects.select_related("photo"), id=face_id)
+        photo = face.photo
+        storage = StorageService()
+
+        # Use the same image resolution that AI detection ran on (1080px thumb or original)
+        source_path = None
+        if photo.thumb_1080_path:
+            candidate = storage.resolve_path(photo.thumb_1080_path)
+            if candidate.exists():
+                source_path = candidate
+        if source_path is None:
+            source_path = storage.resolve_path(photo.file_path)
+
+        if not source_path.exists():
+            raise Http404("Source photo for face crop not found.")
+
+        bbox = face.bbox or {}
+        with Image.open(source_path) as img:
+            oriented = ImageOps.exif_transpose(img).convert("RGB")
+            w, h = oriented.size
+            x1 = float(bbox.get("x1", 0))
+            y1 = float(bbox.get("y1", 0))
+            x2 = float(bbox.get("x2", w))
+            y2 = float(bbox.get("y2", h))
+
+            bw = max(1.0, x2 - x1)
+            bh = max(1.0, y2 - y1)
+            pad_x = bw * 0.25
+            pad_y = bh * 0.25
+
+            crop_box = (
+                max(0, int(x1 - pad_x)),
+                max(0, int(y1 - pad_y)),
+                min(w, int(x2 + pad_x)),
+                min(h, int(y2 + pad_y)),
+            )
+            cropped = oriented.crop(crop_box)
+            cropped.thumbnail((180, 180), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            cropped.save(buf, format="WEBP", quality=82)
+
+        response = HttpResponse(buf.getvalue(), content_type="image/webp")
+        response["Cache-Control"] = "public, max-age=86400"
+        return response

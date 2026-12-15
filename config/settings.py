@@ -109,7 +109,12 @@ HASH_CHECK_MAX_BATCH = int(os.getenv("HASH_CHECK_MAX_BATCH", "2000"))
 # Pluggable AI adapter configuration
 AI_FACE_ADAPTER = os.getenv(
     "AI_FACE_ADAPTER",
-    "apps.ai_pipeline.adapters.null.NullFaceAnalyzer",
+    "apps.ai_pipeline.adapters.face_insightface.InsightFaceAnalyzer",
+)
+FACE_MODEL_NAME = os.getenv("FACE_MODEL_NAME", "buffalo_sc")
+FACE_MIN_CONFIDENCE = float(os.getenv("FACE_MIN_CONFIDENCE", "0.5"))
+FACE_CLUSTER_DISTANCE_THRESHOLD = float(
+    os.getenv("FACE_CLUSTER_DISTANCE_THRESHOLD", "0.45")
 )
 AI_OCR_ADAPTER = os.getenv(
     "AI_OCR_ADAPTER",

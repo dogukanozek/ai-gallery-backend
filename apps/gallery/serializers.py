@@ -1,6 +1,7 @@
 from django.conf import settings
 from rest_framework import serializers
 
+from apps.ai_pipeline.models import PersonCluster
 from apps.gallery.models import Album, Photo
 
 
@@ -178,3 +179,46 @@ class PhotoReprocessSerializer(serializers.Serializer):
         allow_empty=False,
     )
     all = serializers.BooleanField(required=False, default=False)
+
+
+class PersonClusterSerializer(serializers.ModelSerializer):
+    """Serializes a PersonCluster with face crop URL and photo count."""
+
+    photo_count = serializers.IntegerField(read_only=True, default=0)
+    face_count = serializers.IntegerField(read_only=True, default=0)
+    cover_face_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PersonCluster
+        fields = [
+            "id",
+            "name",
+            "cover_face",
+            "cover_face_url",
+            "photo_count",
+            "face_count",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "cover_face_url",
+            "photo_count",
+            "face_count",
+            "created_at",
+        ]
+
+    def get_cover_face_url(self, obj: PersonCluster) -> str | None:
+        if obj.cover_face_id:
+            return f"/api/gallery/faces/{obj.cover_face_id}/crop/"
+        return None
+
+
+class PersonClusterMergeSerializer(serializers.Serializer):
+    """Validates merging one or more PersonClusters into a target cluster."""
+
+    target_cluster_id = serializers.UUIDField()
+    source_cluster_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        allow_empty=False,
+        max_length=100,
+    )

@@ -2,7 +2,7 @@ import uuid
 
 from django.conf import settings
 from django.db import models
-from pgvector.django import VectorField
+from pgvector.django import HnswIndex, VectorField
 
 
 class PersonCluster(models.Model):
@@ -56,6 +56,15 @@ class Face(models.Model):
 
     class Meta:
         ordering = ["-confidence", "-created_at"]
+        indexes = [
+            HnswIndex(
+                name="face_embedding_hnsw_idx",
+                fields=["embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"Face {str(self.id)[:8]} on {self.photo_id}"

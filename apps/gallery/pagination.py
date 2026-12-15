@@ -23,3 +23,12 @@ class AlbumCursorPagination(CursorPagination):
     page_size_query_param = "page_size"
     max_page_size = 100
     ordering = ("-created_at", "-id")
+
+
+class PersonCursorPagination(CursorPagination):
+    """Cursor-based pagination for detected person clusters."""
+
+    page_size = 60
+    page_size_query_param = "page_size"
+    max_page_size = 200
+    ordering = ("-created_at", "-id")

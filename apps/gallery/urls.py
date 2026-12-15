@@ -5,7 +5,11 @@ from apps.gallery.views import (
     AlbumListCreateView,
     AlbumPhotosView,
     CheckHashesView,
+    FaceCropView,
     HealthCheckView,
+    PersonClusterDetailView,
+    PersonClusterListView,
+    PersonClusterMergeView,
     PhotoBulkDeleteView,
     PhotoBulkFavoriteView,
     PhotoDetailView,
@@ -63,5 +67,21 @@ urlpatterns = [
         "gallery/albums/<uuid:album_id>/photos/",
         AlbumPhotosView.as_view(),
         name="album-photos",
+    ),
+    path("gallery/people/", PersonClusterListView.as_view(), name="person-list"),
+    path(
+        "gallery/people/merge/",
+        PersonClusterMergeView.as_view(),
+        name="person-merge",
+    ),
+    path(
+        "gallery/people/<uuid:cluster_id>/",
+        PersonClusterDetailView.as_view(),
+        name="person-detail",
+    ),
+    path(
+        "gallery/faces/<uuid:face_id>/crop/",
+        FaceCropView.as_view(),
+        name="face-crop",
     ),
 ]

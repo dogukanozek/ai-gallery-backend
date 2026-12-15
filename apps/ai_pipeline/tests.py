@@ -224,3 +224,125 @@ class RapidOCRAndSearchTests(TestCase):
         search_resp = self.client.get("/api/gallery/photos/?search=Coffee")
         self.assertEqual(search_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(search_resp.json()["results"]), 1)
+
+
+class FaceClusteringAndPeopleTests(TestCase):
+    """Tests for Phase 6 InsightFace adapter, pgvector clustering, people APIs, and ?persons= filter."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.storage = StorageService(root=Path(self.temp_dir.name))
+        self.storage.ensure_base_dirs()
+
+    def _create_photo(self, tag: str) -> Photo:
+        img_bytes = _create_jpeg_bytes() + tag.encode("utf-8")
+        sha256 = hashlib.sha256(img_bytes).hexdigest()
+        rel_path = self.storage.get_original_relative_path(sha256, ".jpg")
+        abs_path = self.storage.resolve_path(rel_path)
+        abs_path.parent.mkdir(parents=True, exist_ok=True)
+        abs_path.write_bytes(_create_jpeg_bytes())
+        return Photo.objects.create(
+            original_filename=f"{tag}.jpg",
+            file_path=rel_path,
+            sha256=sha256,
+            file_size=len(img_bytes),
+        )
+
+    def test_insightface_adapter_registered(self):
+        adapter = get_face_analyzer(
+            "apps.ai_pipeline.adapters.face_insightface.InsightFaceAnalyzer"
+        )
+        self.assertIsInstance(adapter, BaseFaceAnalyzer)
+
+    def test_pgvector_face_clustering_and_multi_person_intersection(self):
+        from apps.ai_pipeline.clustering import assign_unclustered_faces
+        from apps.ai_pipeline.models import PersonCluster
+
+        # Two orthogonal unit vectors (cosine distance = 1.0)
+        vec_alice = [1.0] + [0.0] * 511
+        vec_bob = [0.0, 1.0] + [0.0] * 510
+
+        p_alice_only = self._create_photo("alice_only")
+        p_both = self._create_photo("both")
+        p_bob_only = self._create_photo("bob_only")
+
+        Face.objects.create(
+            photo=p_alice_only,
+            bbox={"x1": 10, "y1": 10, "x2": 100, "y2": 100},
+            embedding=vec_alice,
+            confidence=0.95,
+        )
+        f_alice_2 = Face.objects.create(
+            photo=p_both,
+            bbox={"x1": 15, "y1": 15, "x2": 95, "y2": 95},
+            embedding=vec_alice,
+            confidence=0.94,
+        )
+        f_bob_1 = Face.objects.create(
+            photo=p_both,
+            bbox={"x1": 150, "y1": 20, "x2": 240, "y2": 110},
+            embedding=vec_bob,
+            confidence=0.92,
+        )
+        Face.objects.create(
+            photo=p_bob_only,
+            bbox={"x1": 30, "y1": 30, "x2": 120, "y2": 120},
+            embedding=vec_bob,
+            confidence=0.91,
+        )
+
+        summary = assign_unclustered_faces(distance_threshold=0.45)
+        self.assertEqual(summary["total_processed"], 4)
+        self.assertEqual(summary["created_clusters"], 2)
+        self.assertEqual(summary["assigned_existing"], 2)
+        self.assertEqual(PersonCluster.objects.count(), 2)
+
+        f_alice_2.refresh_from_db()
+        f_bob_1.refresh_from_db()
+        alice_cluster = f_alice_2.cluster
+        bob_cluster = f_bob_1.cluster
+        self.assertNotEqual(alice_cluster.id, bob_cluster.id)
+
+        # Rename Alice
+        rename_resp = self.client.patch(
+            f"/api/gallery/people/{alice_cluster.id}/",
+            data={"name": "Alice"},
+            format="json",
+        )
+        self.assertEqual(rename_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(rename_resp.json()["name"], "Alice")
+
+        # List people
+        people_resp = self.client.get("/api/gallery/people/")
+        self.assertEqual(people_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(people_resp.json()["results"]), 2)
+
+        # Multi-person intersection filter: only p_both has both Alice & Bob
+        together_resp = self.client.get(
+            f"/api/gallery/photos/?persons={alice_cluster.id},{bob_cluster.id}"
+        )
+        self.assertEqual(together_resp.status_code, status.HTTP_200_OK)
+        results = together_resp.json()["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["id"], str(p_both.id))
+
+        # Face crop endpoint
+        with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
+            crop_resp = self.client.get(f"/api/gallery/faces/{f_alice_2.id}/crop/")
+            self.assertEqual(crop_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(crop_resp["Content-Type"], "image/webp")
+
+        # Merge clusters
+        merge_resp = self.client.post(
+            "/api/gallery/people/merge/",
+            data={
+                "target_cluster_id": str(alice_cluster.id),
+                "source_cluster_ids": [str(bob_cluster.id)],
+            },
+            format="json",
+        )
+        self.assertEqual(merge_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(merge_resp.json()["photo_count"], 3)
+        self.assertEqual(PersonCluster.objects.count(), 1)

@@ -44,6 +44,7 @@ class PhotoSerializer(serializers.ModelSerializer):
         model = Photo
         fields = [
             "id",
+            "source_type",
             "original_filename",
             "relative_source_path",
             "sha256",

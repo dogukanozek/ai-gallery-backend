@@ -7,13 +7,14 @@ from apps.gallery.models import Album, Photo
 class PhotoAdmin(admin.ModelAdmin):
     list_display = (
         "original_filename",
+        "source_type",
         "sha256",
         "media_status",
         "ai_status",
         "taken_at",
         "created_at",
     )
-    list_filter = ("media_status", "ai_status", "is_favorite", "has_text")
+    list_filter = ("source_type", "media_status", "ai_status", "is_favorite", "has_text")
     search_fields = ("original_filename", "relative_source_path", "sha256")
     readonly_fields = ("id", "sha256", "created_at")
 

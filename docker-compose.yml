@@ -34,13 +34,29 @@ services:
     container_name: ai_gallery_backend
     command: >
       sh -c "python manage.py migrate &&
+             python manage.py scan_library --enqueue &&
              python manage.py runserver 0.0.0.0:8000"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      STORAGE_ROOT: ${STORAGE_ROOT:-/app/storage}
+      HOST_HOME_ROOT: ${HOST_HOME_ROOT:-/host_home}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,0.0.0.0,backend}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000}
     volumes:
       - .:/app
+      - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
     ports:
       - "${BACKEND_HOST_PORT:-8000}:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,13 +66,25 @@ services:
   worker_ingest:
     build: .
     container_name: ai_gallery_worker_ingest
-    command: celery -A config worker -Q ingest_fast,celery --loglevel=info --concurrency=${CELERY_INGEST_CONCURRENCY:-4}
+    command: celery -A config worker -B -s /tmp/celerybeat-schedule -Q ingest_fast,celery --loglevel=info --concurrency=${CELERY_INGEST_CONCURRENCY:-4}
     environment:
       WORKER_ROLE: ingest
+      POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      STORAGE_ROOT: ${STORAGE_ROOT:-/app/storage}
+      HOST_HOME_ROOT: ${HOST_HOME_ROOT:-/host_home}
     volumes:
       - .:/app
+      - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
     env_file:
-      - .env
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,10 +99,22 @@ services:
       WORKER_ROLE: faces
       OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
       OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      STORAGE_ROOT: ${STORAGE_ROOT:-/app/storage}
+      HOST_HOME_ROOT: ${HOST_HOME_ROOT:-/host_home}
     volumes:
       - .:/app
+      - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
     env_file:
-      - .env
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,10 +129,22 @@ services:
       WORKER_ROLE: ocr
       OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
       OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      STORAGE_ROOT: ${STORAGE_ROOT:-/app/storage}
+      HOST_HOME_ROOT: ${HOST_HOME_ROOT:-/host_home}
     volumes:
       - .:/app
+      - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
     env_file:
-      - .env
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy

@@ -42,8 +42,12 @@ from apps.gallery.serializers import (
     PhotoSerializer,
     PhotoUpdateSerializer,
 )
+from apps.gallery.services.library_scanner import (
+    discover_photo_roots,
+    get_scan_state,
+)
 from apps.gallery.services.storage import StorageService, UnsupportedMediaError
-from apps.gallery.tasks import process_uploaded_photo
+from apps.gallery.tasks import process_uploaded_photo, scan_local_library_task
 
 logger = logging.getLogger(__name__)
 
@@ -974,3 +978,28 @@ class PersonClusterReclusterView(APIView):
             reset_all=reset_all,
         )
         return Response(summary, status=status.HTTP_200_OK)
+
+
+class LibraryScanStatusView(APIView):
+    """Return discovered host photo directories and latest background scan progress."""
+
+    def get(self, request):
+        return Response(get_scan_state(), status=status.HTTP_200_OK)
+
+
+class LibraryScanTriggerView(APIView):
+    """Enqueue an asynchronous scan of auto-discovered host photo directories."""
+
+    def post(self, request):
+        roots = discover_photo_roots()
+        task = scan_local_library_task.delay(force=True)
+        return Response(
+            {
+                "status": "queued",
+                "task_id": str(task.id),
+                "discovered_roots": [
+                    {"label": root.label, "path": str(root.path)} for root in roots
+                ],
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )

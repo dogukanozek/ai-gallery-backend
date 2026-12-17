@@ -65,8 +65,34 @@ class StorageService:
             return f"thumbs_1080/{sha256[:2]}/{sha256}.webp"
         raise ValueError(f"Unsupported thumbnail size: {size}")
 
-    def resolve_path(self, relative_path: str) -> Path:
-        return self.root / relative_path
+    def resolve_path(self, relative_or_absolute_path: str) -> Path:
+        path = Path(relative_or_absolute_path)
+        if path.is_absolute():
+            return path
+        return self.root / path
+
+    def is_managed_path(self, path_str: str) -> bool:
+        """Return True if path_str resolves inside STORAGE_ROOT."""
+        if not path_str:
+            return False
+        try:
+            resolved_target = self.resolve_path(path_str).resolve(strict=False)
+            resolved_root = self.root.resolve(strict=False)
+            return resolved_target.is_relative_to(resolved_root)
+        except OSError:
+            return False
+
+    @staticmethod
+    def compute_file_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+        """Stream a file from disk and return its lowercase SHA-256 hex digest."""
+        hasher = hashlib.sha256()
+        with open(file_path, "rb") as fh:
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+        return hasher.hexdigest()
 
     def stage_upload_and_hash(self, uploaded_file: UploadedFile) -> Tuple[str, int, Path, str]:
         """
@@ -107,7 +133,16 @@ class StorageService:
         tmp_path.unlink(missing_ok=True)
 
     def delete_photo_files(self, photo) -> None:
-        """Remove original and thumbnail files for a photo from local storage."""
-        for rel_path in (photo.file_path, photo.thumb_300_path, photo.thumb_1080_path):
-            if rel_path:
+        """
+        Remove managed original and generated thumbnail files for a photo.
+
+        External/read-only scanned originals outside STORAGE_ROOT are never deleted.
+        """
+        if getattr(photo, "source_type", "UPLOAD") == "UPLOAD" and self.is_managed_path(
+            photo.file_path
+        ):
+            self.resolve_path(photo.file_path).unlink(missing_ok=True)
+
+        for rel_path in (photo.thumb_300_path, photo.thumb_1080_path):
+            if rel_path and self.is_managed_path(rel_path):
                 self.resolve_path(rel_path).unlink(missing_ok=True)

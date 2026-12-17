@@ -5,12 +5,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase, override_settings
 from PIL import Image
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from apps.gallery.models import Photo
+from apps.gallery.services.library_scanner import (
+    discover_photo_roots,
+    scan_local_library,
+)
 from apps.gallery.services.media import process_photo_media
 from apps.gallery.services.storage import StorageService
 
@@ -530,3 +535,202 @@ class Phase9OptimizationTests(TestCase):
                 payload["accepted"][0]["relative_source_path"], "B/fresh.jpg"
             )
             mock_delay.assert_called_once()
+
+
+class CrossPlatformLibraryScannerTests(TestCase):
+    """Tests for cross-platform host directory discovery and zero-copy local scanning."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.host_home = self.root / "host_home"
+        self.storage_root = self.root / "storage"
+        self.host_home.mkdir()
+        self.storage_root.mkdir()
+
+    def test_discover_photo_roots_supports_xdg_turkish_and_onedrive_and_excludes_storage(self):
+        # XDG Linux user-dirs (including a disabled $HOME dir that must be ignored)
+        xdg_dir = self.host_home / ".config"
+        xdg_dir.mkdir()
+        (self.host_home / "ÖzelResimler").mkdir()
+        (xdg_dir / "user-dirs.dirs").write_text(
+            'XDG_PICTURES_DIR="$HOME/ÖzelResimler"\n'
+            'XDG_DESKTOP_DIR="$HOME"\n'
+            'XDG_DOWNLOAD_DIR="$HOME/İndirilenler"\n',
+            encoding="utf-8",
+        )
+        (self.host_home / "İndirilenler").mkdir()
+        (self.host_home / "Desktop").mkdir()
+        (self.host_home / "OneDrive - Personal" / "Pictures").mkdir(parents=True)
+        # Nested storage inside Desktop must not be treated as a separate root
+        nested_storage = self.host_home / "Desktop" / "my_storage"
+        nested_storage.mkdir()
+
+        roots = discover_photo_roots(
+            host_home=self.host_home,
+            extra_roots=[],
+            storage_root=nested_storage,
+        )
+        discovered_paths = {r.path for r in roots}
+
+        self.assertIn((self.host_home / "ÖzelResimler").resolve(), discovered_paths)
+        self.assertIn((self.host_home / "İndirilenler").resolve(), discovered_paths)
+        self.assertIn((self.host_home / "Desktop").resolve(), discovered_paths)
+        self.assertIn(
+            (self.host_home / "OneDrive - Personal" / "Pictures").resolve(),
+            discovered_paths,
+        )
+        self.assertNotIn(self.host_home.resolve(), discovered_paths)
+        self.assertNotIn(nested_storage.resolve(), discovered_paths)
+
+    def test_scan_local_library_indexes_without_copy_skips_junk_and_prunes_deleted(self):
+        pictures = self.host_home / "Pictures"
+        desktop = self.host_home / "Desktop"
+        pictures.mkdir()
+        desktop.mkdir()
+
+        # Valid photos
+        img_a = _create_test_image_bytes(size=(1200, 900))
+        img_b = _create_test_image_bytes(size=(800, 600))
+        photo_a_path = pictures / "holiday.jpg"
+        photo_b_path = desktop / "screenshot.png"
+        photo_a_path.write_bytes(img_a)
+        photo_b_path.write_bytes(img_b)
+
+        # Junk files that must be ignored
+        (pictures / "._holiday.jpg").write_bytes(img_a)
+        (pictures / "tiny.png").write_bytes(b"tiny")
+        ignored_nm = desktop / "project" / "node_modules"
+        ignored_nm.mkdir(parents=True)
+        (ignored_nm / "icon.png").write_bytes(img_b)
+        nested_storage = desktop / "ai-gallery-backend" / "storage"
+        (nested_storage / "thumbs_300").mkdir(parents=True)
+        (nested_storage / "thumbs_1080").mkdir(parents=True)
+        (nested_storage / "thumbs_300" / "thumb.webp").write_bytes(img_b)
+
+        storage = StorageService(root=self.storage_root)
+
+        with patch("apps.gallery.tasks.process_uploaded_photo.delay") as mock_delay, patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                result1 = scan_local_library(
+                    host_home=self.host_home,
+                    extra_roots=[],
+                    storage=storage,
+                    min_file_bytes=100,
+                )
+
+        self.assertEqual(result1["added"], 2)
+        self.assertEqual(result1["errors"], 0)
+        self.assertEqual(Photo.objects.filter(source_type=Photo.SourceType.LOCAL_SCAN).count(), 2)
+        self.assertEqual(mock_delay.call_count, 2)
+
+        # Originals must NOT be copied into STORAGE_ROOT/originals
+        self.assertFalse((self.storage_root / "originals").exists())
+
+        photo_a = Photo.objects.get(original_filename="holiday.jpg")
+        self.assertEqual(photo_a.file_path, str(photo_a_path.resolve()))
+        self.assertEqual(photo_a.relative_source_path, "Pictures/holiday.jpg")
+
+        # Repeat scan must fast-skip via (file_size, mtime_ns) without re-hashing
+        with patch.object(
+            StorageService,
+            "compute_file_sha256",
+            side_effect=AssertionError("Unchanged files should not be re-hashed"),
+        ), patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            result2 = scan_local_library(
+                host_home=self.host_home,
+                extra_roots=[],
+                storage=storage,
+                min_file_bytes=100,
+            )
+        self.assertEqual(result2["added"], 0)
+        self.assertEqual(result2["skipped"], 2)
+
+        # Moving a file updates its path instead of creating a duplicate
+        moved_path = pictures / "holiday_renamed.jpg"
+        photo_a_path.rename(moved_path)
+        with patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            result3 = scan_local_library(
+                host_home=self.host_home,
+                extra_roots=[],
+                storage=storage,
+                min_file_bytes=100,
+            )
+        self.assertEqual(result3["updated"], 1)
+        self.assertEqual(result3["added"], 0)
+        photo_a.refresh_from_db()
+        self.assertEqual(photo_a.file_path, str(moved_path.resolve()))
+        self.assertEqual(photo_a.original_filename, "holiday_renamed.jpg")
+
+        # Deleting a scanned photo in the gallery must NOT delete the host original on disk
+        thumb_path = storage.resolve_path(storage.get_thumb_relative_path(photo_a.sha256, 300))
+        thumb_path.parent.mkdir(parents=True, exist_ok=True)
+        thumb_path.write_bytes(b"webp")
+        photo_a.thumb_300_path = storage.get_thumb_relative_path(photo_a.sha256, 300)
+        photo_a.save(update_fields=["thumb_300_path"])
+        storage.delete_photo_files(photo_a)
+        self.assertTrue(moved_path.exists())
+        self.assertFalse(thumb_path.exists())
+        moved_path.unlink()
+        photo_a.delete()
+
+        # Deleting a remaining photo on disk prunes its DB row on next scan
+        photo_b_path.unlink()
+        with patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            result4 = scan_local_library(
+                host_home=self.host_home,
+                extra_roots=[],
+                storage=storage,
+                min_file_bytes=100,
+            )
+        self.assertEqual(result4["removed"], 1)
+        self.assertEqual(Photo.objects.filter(source_type=Photo.SourceType.LOCAL_SCAN).count(), 0)
+
+    def test_library_scan_endpoints_and_management_command(self):
+        (self.host_home / "Pictures").mkdir()
+        with override_settings(
+            HOST_HOME_ROOT=str(self.host_home),
+            HOST_MEDIA_ROOT=str(self.root / "no_media"),
+            AUTO_SCAN_ROOTS=[],
+            STORAGE_ROOT=self.storage_root,
+        ):
+            with patch(
+                "apps.gallery.services.library_scanner._get_redis_client",
+                return_value=None,
+            ):
+                status_resp = self.client.get("/api/gallery/library/status/")
+                self.assertEqual(status_resp.status_code, status.HTTP_200_OK)
+                status_data = status_resp.json()
+                self.assertEqual(status_data["status"], "idle")
+                self.assertEqual(len(status_data["discovered_roots"]), 1)
+
+            with patch("apps.gallery.views.scan_local_library_task.delay") as mock_delay:
+                mock_delay.return_value.id = "scan-task-123"
+                trigger_resp = self.client.post("/api/gallery/library/scan/")
+                self.assertEqual(trigger_resp.status_code, status.HTTP_202_ACCEPTED)
+                self.assertEqual(trigger_resp.json()["task_id"], "scan-task-123")
+                mock_delay.assert_called_once_with(force=True)
+
+            out = io.StringIO()
+            with patch(
+                "apps.gallery.management.commands.scan_library.scan_local_library_task.delay"
+            ) as mock_cmd_delay:
+                mock_cmd_delay.return_value.id = "cmd-task-456"
+                call_command("scan_library", "--enqueue", stdout=out)
+                self.assertIn("cmd-task-456", out.getvalue())
+                mock_cmd_delay.assert_called_once_with(force=True)
+

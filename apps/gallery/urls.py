@@ -8,6 +8,8 @@ from apps.gallery.views import (
     FaceCropView,
     GalleryAIStatusView,
     HealthCheckView,
+    LibraryScanStatusView,
+    LibraryScanTriggerView,
     PersonClusterDetailView,
     PersonClusterListView,
     PersonClusterMergeView,
@@ -60,6 +62,16 @@ urlpatterns = [
         "gallery/ai-status/",
         GalleryAIStatusView.as_view(),
         name="gallery-ai-status",
+    ),
+    path(
+        "gallery/library/status/",
+        LibraryScanStatusView.as_view(),
+        name="library-scan-status",
+    ),
+    path(
+        "gallery/library/scan/",
+        LibraryScanTriggerView.as_view(),
+        name="library-scan-trigger",
     ),
     path(
         "gallery/photos/<uuid:photo_id>/",

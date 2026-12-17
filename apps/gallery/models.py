@@ -21,6 +21,10 @@ class Photo(models.Model):
         COMPLETED = "COMPLETED", "Completed"
         FAILED = "FAILED", "Failed"
 
+    class SourceType(models.TextChoices):
+        UPLOAD = "UPLOAD", "Uploaded"
+        LOCAL_SCAN = "LOCAL_SCAN", "Local Scan"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     owner = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -29,9 +33,16 @@ class Photo(models.Model):
         blank=True,
         related_name="photos",
     )
+    source_type = models.CharField(
+        max_length=20,
+        choices=SourceType.choices,
+        default=SourceType.UPLOAD,
+        db_index=True,
+    )
     original_filename = models.CharField(max_length=512)
     relative_source_path = models.CharField(max_length=1024, blank=True, default="")
     file_path = models.CharField(max_length=1024)
+    source_mtime_ns = models.BigIntegerField(null=True, blank=True)
     thumb_300_path = models.CharField(max_length=1024, blank=True, default="")
     thumb_1080_path = models.CharField(max_length=1024, blank=True, default="")
     blurhash = models.CharField(max_length=128, blank=True, default="")

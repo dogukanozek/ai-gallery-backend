@@ -106,6 +106,23 @@ THUMB_LARGE_SIZE = int(os.getenv("THUMB_LARGE_SIZE", "1080"))
 THUMB_WEBP_QUALITY = int(os.getenv("THUMB_WEBP_QUALITY", "82"))
 HASH_CHECK_MAX_BATCH = int(os.getenv("HASH_CHECK_MAX_BATCH", "2000"))
 
+# Cross-platform local library auto-scan configuration
+AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "True").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+AUTO_SCAN_INTERVAL_SECONDS = int(os.getenv("AUTO_SCAN_INTERVAL_SECONDS", "300"))
+HOST_HOME_ROOT = os.getenv("HOST_HOME_ROOT", "/host_home")
+HOST_MEDIA_ROOT = os.getenv("HOST_MEDIA_ROOT", "/host_media")
+AUTO_SCAN_ROOTS = _split_csv(os.getenv("AUTO_SCAN_ROOTS", ""), [])
+LIBRARY_SCAN_MIN_FILE_BYTES = int(
+    os.getenv("LIBRARY_SCAN_MIN_FILE_BYTES", "10240")
+)
+LIBRARY_SCAN_PRUNE_MISSING = os.getenv(
+    "LIBRARY_SCAN_PRUNE_MISSING", "True"
+).lower() in ("1", "true", "yes")
+
 # Pluggable AI adapter configuration & resource limits
 AI_CPU_THREADS = int(os.getenv("AI_CPU_THREADS", "2"))
 AI_ENABLE_OCR = os.getenv("AI_ENABLE_OCR", "True").lower() in ("1", "true", "yes")
@@ -180,8 +197,19 @@ CELERY_TASK_QUEUES = (
 CELERY_TASK_DEFAULT_QUEUE = "ingest_fast"
 CELERY_TASK_ROUTES = {
     "gallery.process_uploaded_photo": {"queue": "ingest_fast"},
+    "gallery.scan_local_library": {"queue": "ingest_fast"},
     "ai_pipeline.run_faces_for_photo": {"queue": "ai_faces"},
     "ai_pipeline.cluster_faces": {"queue": "ai_faces"},
     "ai_pipeline.run_ocr_for_photo": {"queue": "ai_ocr"},
     "ai_pipeline.run_for_photo": {"queue": "ai_inference"},
 }
+CELERY_BEAT_SCHEDULE = (
+    {
+        "auto-scan-local-library": {
+            "task": "gallery.scan_local_library",
+            "schedule": AUTO_SCAN_INTERVAL_SECONDS,
+        }
+    }
+    if AUTO_SCAN_ENABLED and AUTO_SCAN_INTERVAL_SECONDS > 0
+    else {}
+)

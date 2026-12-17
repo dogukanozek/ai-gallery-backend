@@ -55,7 +55,8 @@ class Photo(models.Model):
     is_favorite = models.BooleanField(default=False, db_index=True)
     has_text = models.BooleanField(default=False, db_index=True)
     ocr_text = models.TextField(blank=True, default="")
-    semantic_embedding = VectorField(dimensions=512, null=True, blank=True)
+    ai_caption = models.TextField(blank=True, default="")
+    semantic_embedding = VectorField(dimensions=768, null=True, blank=True)
     media_status = models.CharField(
         max_length=20,
         choices=MediaStatus.choices,
@@ -91,6 +92,11 @@ class Photo(models.Model):
             GinIndex(
                 fields=["ocr_text"],
                 name="photo_ocr_trgm_gin_idx",
+                opclasses=["gin_trgm_ops"],
+            ),
+            GinIndex(
+                fields=["ai_caption"],
+                name="photo_caption_trgm_gin_idx",
                 opclasses=["gin_trgm_ops"],
             ),
             HnswIndex(

@@ -127,7 +127,12 @@ LIBRARY_SCAN_PRUNE_MISSING = os.getenv(
 AI_CPU_THREADS = int(os.getenv("AI_CPU_THREADS", "2"))
 AI_ENABLE_OCR = os.getenv("AI_ENABLE_OCR", "True").lower() in ("1", "true", "yes")
 AI_ENABLE_FACES = os.getenv("AI_ENABLE_FACES", "True").lower() in ("1", "true", "yes")
-AI_ENABLE_SEMANTIC = os.getenv("AI_ENABLE_SEMANTIC", "False").lower() in (
+AI_ENABLE_SEMANTIC = os.getenv("AI_ENABLE_SEMANTIC", "True").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+AI_ENABLE_CAPTION = os.getenv("AI_ENABLE_CAPTION", "True").lower() in (
     "1",
     "true",
     "yes",
@@ -151,8 +156,26 @@ AI_OCR_ADAPTER = os.getenv(
 OCR_MIN_CONFIDENCE = float(os.getenv("OCR_MIN_CONFIDENCE", "0.5"))
 AI_EMBEDDER_ADAPTER = os.getenv(
     "AI_EMBEDDER_ADAPTER",
-    "apps.ai_pipeline.adapters.embedder_clip.FastEmbedCLIPAdapter",
+    "apps.ai_pipeline.adapters.embedder_siglip2.SigLIP2ONNXAdapter",
 )
+AI_CAPTION_ADAPTER = os.getenv(
+    "AI_CAPTION_ADAPTER",
+    "apps.ai_pipeline.adapters.caption_smolvlm.SmolVLM256Adapter",
+)
+SMOLVLM_REPO_ID = os.getenv(
+    "SMOLVLM_REPO_ID", "HuggingFaceTB/SmolVLM-256M-Instruct"
+)
+SMOLVLM_MAX_NEW_TOKENS = int(os.getenv("SMOLVLM_MAX_NEW_TOKENS", "60"))
+SIGLIP2_REPO_ID = os.getenv(
+    "SIGLIP2_REPO_ID", "onnx-community/siglip2-base-patch16-224-ONNX"
+)
+SIGLIP2_VISION_FILE = os.getenv(
+    "SIGLIP2_VISION_FILE", "onnx/vision_model_int8.onnx"
+)
+SIGLIP2_TEXT_FILE = os.getenv(
+    "SIGLIP2_TEXT_FILE", "onnx/text_model_int8.onnx"
+)
+SEMANTIC_MIN_SIMILARITY = float(os.getenv("SEMANTIC_MIN_SIMILARITY", "0.09"))
 CLIP_VISION_MODEL = os.getenv(
     "CLIP_VISION_MODEL", "Qdrant/clip-ViT-B-32-vision"
 )

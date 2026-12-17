@@ -1,9 +1,11 @@
 from pathlib import Path
 
 from apps.ai_pipeline.interfaces import (
+    BaseCaptionAnalyzer,
     BaseFaceAnalyzer,
     BaseOCRAnalyzer,
     BaseSemanticEmbedder,
+    CaptionResult,
     FaceDetectionResult,
     OCRResult,
     SemanticEmbeddingResult,
@@ -32,3 +34,10 @@ class NullSemanticEmbedder(BaseSemanticEmbedder):
 
     def embed_text(self, query: str) -> SemanticEmbeddingResult:
         return SemanticEmbeddingResult(vector=[])
+
+
+class NullCaptionAnalyzer(BaseCaptionAnalyzer):
+    """Default no-op caption analyzer."""
+
+    def describe(self, image_path: Path) -> CaptionResult:
+        return CaptionResult(caption="")

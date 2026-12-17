@@ -39,6 +39,8 @@ class PhotoSerializer(serializers.ModelSerializer):
     original_url = serializers.SerializerMethodField()
     download_url = serializers.SerializerMethodField()
     similarity = serializers.SerializerMethodField()
+    has_semantic = serializers.SerializerMethodField()
+    semantic_preview = serializers.SerializerMethodField()
 
     class Meta:
         model = Photo
@@ -58,6 +60,9 @@ class PhotoSerializer(serializers.ModelSerializer):
             "is_favorite",
             "has_text",
             "ocr_text",
+            "ai_caption",
+            "has_semantic",
+            "semantic_preview",
             "media_status",
             "ai_status",
             "ai_error",
@@ -69,6 +74,16 @@ class PhotoSerializer(serializers.ModelSerializer):
             "similarity",
         ]
         read_only_fields = fields
+
+    def get_has_semantic(self, obj: Photo) -> bool:
+        return obj.semantic_embedding is not None
+
+    def get_semantic_preview(self, obj: Photo) -> str | None:
+        vec = obj.semantic_embedding
+        if vec is None:
+            return None
+        head = ", ".join(f"{float(v):.4f}" for v in vec[:6])
+        return f"{len(vec)}-d [{head}, ...]"
 
     def get_similarity(self, obj: Photo) -> float | None:
         dist = getattr(obj, "semantic_distance", None)

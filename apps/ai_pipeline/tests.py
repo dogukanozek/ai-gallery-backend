@@ -54,10 +54,10 @@ class _FakeFace(BaseFaceAnalyzer):
 
 class _FakeEmbedder(BaseSemanticEmbedder):
     def embed_image(self, image_path: Path) -> SemanticEmbeddingResult:
-        return SemanticEmbeddingResult(vector=[0.2] * 512)
+        return SemanticEmbeddingResult(vector=[0.2] * 768)
 
     def embed_text(self, query: str) -> SemanticEmbeddingResult:
-        return SemanticEmbeddingResult(vector=[0.2] * 512)
+        return SemanticEmbeddingResult(vector=[0.2] * 768)
 
 
 class _BrokenOCR(BaseOCRAnalyzer):
@@ -415,9 +415,15 @@ class SemanticSearchAndSimilarFramesTests(TestCase):
         )
         self.assertIsInstance(adapter, BaseSemanticEmbedder)
 
+    def test_siglip2_adapter_registered(self):
+        adapter = get_semantic_embedder(
+            "apps.ai_pipeline.adapters.embedder_siglip2.SigLIP2ONNXAdapter"
+        )
+        self.assertIsInstance(adapter, BaseSemanticEmbedder)
+
     def test_semantic_search_ranks_by_cosine_similarity(self):
-        vec_street = [1.0] + [0.0] * 511
-        vec_beach = [0.0, 1.0] + [0.0] * 510
+        vec_street = [1.0] + [0.0] * 767
+        vec_beach = [0.0, 1.0] + [0.0] * 766
 
         p_street = Photo.objects.create(
             original_filename="night_street.jpg",
@@ -456,9 +462,9 @@ class SemanticSearchAndSimilarFramesTests(TestCase):
     def test_similar_frames_groups_consecutive_similar_shots(self):
         from datetime import datetime, timezone as dt_timezone
 
-        vec_a1 = [1.0, 0.0] + [0.0] * 510
-        vec_a2 = [0.99, 0.14] + [0.0] * 510  # cosine sim ~ 0.99
-        vec_b = [0.0, 0.0, 1.0] + [0.0] * 509
+        vec_a1 = [1.0, 0.0] + [0.0] * 766
+        vec_a2 = [0.99, 0.14] + [0.0] * 766  # cosine sim ~ 0.99
+        vec_b = [0.0, 0.0, 1.0] + [0.0] * 765
 
         p1 = Photo.objects.create(
             original_filename="shot_1.jpg",

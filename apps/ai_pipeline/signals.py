@@ -15,6 +15,7 @@ def warm_ai_models(role: str | None = None) -> list[str]:
     target_role = role or os.getenv("WORKER_ROLE", "")
     warmed: list[str] = []
     from apps.ai_pipeline.registry import (
+        get_caption_analyzer,
         get_face_analyzer,
         get_ocr_analyzer,
         get_semantic_embedder,
@@ -36,9 +37,13 @@ def warm_ai_models(role: str | None = None) -> list[str]:
         embedder = get_semantic_embedder()
         if hasattr(embedder, "_get_vision"):
             embedder._get_vision()
-        if hasattr(embedder, "_get_text"):
-            embedder._get_text()
         warmed.append("semantic")
+
+    if target_role in ("faces", "ai") and getattr(settings, "AI_ENABLE_CAPTION", False):
+        captioner = get_caption_analyzer()
+        if hasattr(captioner, "_ensure_loaded"):
+            captioner._ensure_loaded()
+        warmed.append("caption")
 
     return warmed
 

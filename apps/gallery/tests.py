@@ -410,8 +410,8 @@ class Phase9OptimizationTests(TestCase):
         )
         from apps.ai_pipeline.models import Face
 
-        vec_match = [1.0] + [0.0] * 511
-        vec_other = [0.0, 1.0] + [0.0] * 510
+        vec_match = [1.0] + [0.0] * 767
+        vec_other = [0.0, 1.0] + [0.0] * 766
 
         p1 = Photo.objects.create(
             original_filename="match_1.jpg",
@@ -427,7 +427,7 @@ class Phase9OptimizationTests(TestCase):
             sha256="b2" * 32,
             has_text=True,
             ocr_text="Receipt #2",
-            semantic_embedding=[0.95, 0.31] + [0.0] * 510,
+            semantic_embedding=[0.95, 0.31] + [0.0] * 766,
         )
         # Missing face -> should be filtered out by has_faces=true
         Photo.objects.create(

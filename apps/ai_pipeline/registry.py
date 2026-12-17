@@ -4,6 +4,7 @@ from django.conf import settings
 from django.utils.module_loading import import_string
 
 from apps.ai_pipeline.interfaces import (
+    BaseCaptionAnalyzer,
     BaseFaceAnalyzer,
     BaseOCRAnalyzer,
     BaseSemanticEmbedder,
@@ -36,3 +37,9 @@ def get_ocr_analyzer(dotted_path: str | None = None) -> BaseOCRAnalyzer:
 def get_semantic_embedder(dotted_path: str | None = None) -> BaseSemanticEmbedder:
     path = dotted_path or settings.AI_EMBEDDER_ADAPTER
     return _load_adapter(path, BaseSemanticEmbedder)
+
+
+@lru_cache(maxsize=4)
+def get_caption_analyzer(dotted_path: str | None = None) -> BaseCaptionAnalyzer:
+    path = dotted_path or settings.AI_CAPTION_ADAPTER
+    return _load_adapter(path, BaseCaptionAnalyzer)

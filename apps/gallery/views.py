@@ -1,6 +1,7 @@
 import io
 import logging
 import mimetypes
+import re
 import uuid
 from datetime import datetime, time as dt_time, timezone as dt_timezone
 from pathlib import Path
@@ -9,15 +10,18 @@ import redis
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.db.models import (
+    Case,
     CharField,
     Count,
     F,
+    FloatField,
     Func,
     IntegerField,
     OuterRef,
     Q,
     Subquery,
     Value,
+    When,
 )
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Coalesce, ExtractYear
@@ -331,6 +335,65 @@ def _parse_non_negative_int(raw_value: str | None) -> int | None:
         return None
 
 
+_CAPTION_TR_EN_MAP = {
+    "kız": ["girl", "woman", "female"],
+    "kiz": ["girl", "woman", "female"],
+    "kadın": ["woman", "girl", "female", "lady"],
+    "kadin": ["woman", "girl", "female", "lady"],
+    "erkek": ["man", "boy", "male"],
+    "adam": ["man", "male"],
+    "insan": ["person", "people", "man", "woman", "girl", "boy"],
+    "kişi": ["person", "people"],
+    "çocuk": ["child", "kid", "boy", "girl"],
+    "cocuk": ["child", "kid", "boy", "girl"],
+    "bebek": ["baby", "infant"],
+    "kedi": ["cat", "kitten"],
+    "köpek": ["dog", "puppy"],
+    "kopek": ["dog", "puppy"],
+    "araba": ["car", "vehicle", "sedan", "suv"],
+    "ağaç": ["tree", "trees", "forest"],
+    "agac": ["tree", "trees", "forest"],
+    "doğa": ["nature", "landscape", "forest", "tree", "mountain"],
+    "doga": ["nature", "landscape", "forest", "tree", "mountain"],
+    "manzara": ["landscape", "scenery", "view", "mountain", "nature"],
+    "deniz": ["sea", "ocean", "beach", "water"],
+    "sahil": ["beach", "coast", "shore"],
+    "dağ": ["mountain", "hill"],
+    "gökyüzü": ["sky", "clouds"],
+    "yemek": ["food", "meal", "dish", "plate"],
+    "kahve": ["coffee", "cup", "mug"],
+    "kitap": ["book", "books"],
+    "bilgisayar": ["computer", "laptop", "screen", "monitor"],
+    "ekran": ["screen", "monitor", "display", "screenshot"],
+    "telefon": ["phone", "smartphone"],
+    "gece": ["night", "dark"],
+    "sokak": ["street", "road"],
+    "ev": ["house", "home", "building", "room"],
+    "çiçek": ["flower", "flowers"],
+    "cicek": ["flower", "flowers"],
+}
+
+
+def _build_caption_search_q(query: str) -> Q | None:
+    """Build a PostgreSQL word-boundary Q filter over ai_caption with TR->EN expansion."""
+    tokens = [t.strip(".,!?;:\"'()[]{}").lower() for t in (query or "").split()]
+    tokens = [t for t in tokens if len(t) >= 2]
+    if not tokens:
+        return None
+
+    combined = Q()
+    for token in tokens:
+        terms = [token]
+        if token in _CAPTION_TR_EN_MAP:
+            terms.extend(_CAPTION_TR_EN_MAP[token])
+        token_q = Q()
+        for term in terms:
+            pattern = rf"\y{re.escape(term)}\y"
+            token_q |= Q(ai_caption__iregex=pattern)
+        combined &= token_q
+    return combined
+
+
 class PhotoListView(generics.ListAPIView):
     """
     Unified cursor-paginated gallery endpoint combining semantic vector search,
@@ -356,23 +419,37 @@ class PhotoListView(generics.ListAPIView):
             embed_result = get_semantic_embedder().embed_text(semantic_query)
             if not embed_result.vector:
                 return Photo.objects.none()
+            default_min_sim = float(
+                getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.06)
+            )
             try:
                 min_similarity = float(
-                    self.request.query_params.get("min_similarity", 0.12)
+                    self.request.query_params.get("min_similarity", default_min_sim)
                 )
             except (TypeError, ValueError):
-                min_similarity = 0.12
+                min_similarity = default_min_sim
             max_distance = max(0.0, 1.0 - min_similarity)
             self._has_semantic_vector = True
-            qs = (
-                qs.filter(semantic_embedding__isnull=False)
-                .annotate(
-                    semantic_distance=CosineDistance(
-                        "semantic_embedding", embed_result.vector
+            caption_q = _build_caption_search_q(semantic_query)
+            base_distance = CosineDistance("semantic_embedding", embed_result.vector)
+            if caption_q is not None:
+                qs = (
+                    qs.filter(semantic_embedding__isnull=False)
+                    .annotate(
+                        semantic_distance=Case(
+                            When(caption_q, then=base_distance - Value(0.2)),
+                            default=base_distance,
+                            output_field=FloatField(),
+                        )
                     )
+                    .filter(Q(semantic_distance__lte=max_distance) | caption_q)
                 )
-                .filter(semantic_distance__lte=max_distance)
-            )
+            else:
+                qs = (
+                    qs.filter(semantic_embedding__isnull=False)
+                    .annotate(semantic_distance=base_distance)
+                    .filter(semantic_distance__lte=max_distance)
+                )
 
         favorite_param = self.request.query_params.get("favorite")
         if favorite_param in ("true", "1", "yes"):
@@ -386,6 +463,7 @@ class PhotoListView(generics.ListAPIView):
                 Q(original_filename__icontains=search_param)
                 | Q(relative_source_path__icontains=search_param)
                 | Q(ocr_text__icontains=search_param)
+                | Q(ai_caption__icontains=search_param)
             )
 
         has_text_param = self.request.query_params.get("has_text")
@@ -936,10 +1014,13 @@ class PhotoSemanticSearchView(APIView):
         except (TypeError, ValueError):
             limit = 40
 
+        default_min_sim = float(getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.06))
         try:
-            min_similarity = float(request.query_params.get("min_similarity", 0.12))
+            min_similarity = float(
+                request.query_params.get("min_similarity", default_min_sim)
+            )
         except (TypeError, ValueError):
-            min_similarity = 0.12
+            min_similarity = default_min_sim
 
         embed_result = get_semantic_embedder().embed_text(query)
         if not embed_result.vector:

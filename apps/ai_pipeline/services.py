@@ -5,6 +5,7 @@ from django.db import transaction
 
 from apps.ai_pipeline.models import Face
 from apps.ai_pipeline.registry import (
+    get_caption_analyzer,
     get_face_analyzer,
     get_ocr_analyzer,
     get_semantic_embedder,
@@ -106,11 +107,18 @@ def process_photo_faces_and_semantic(
         if getattr(settings, "AI_ENABLE_SEMANTIC", False)
         else None
     )
+    caption_result = (
+        get_caption_analyzer().describe(image_path)
+        if getattr(settings, "AI_ENABLE_CAPTION", False)
+        else None
+    )
 
     with transaction.atomic():
         locked = Photo.objects.select_for_update().get(id=photo_id)
         if embedding_result is not None and embedding_result.vector:
             locked.semantic_embedding = embedding_result.vector
+        if caption_result is not None and caption_result.caption:
+            locked.ai_caption = caption_result.caption
         locked.face_status = Photo.AIStatus.COMPLETED
         _sync_aggregate_ai_status(locked)
         if locked.ai_status == Photo.AIStatus.COMPLETED:
@@ -118,6 +126,7 @@ def process_photo_faces_and_semantic(
         locked.save(
             update_fields=[
                 "semantic_embedding",
+                "ai_caption",
                 "face_status",
                 "ai_status",
                 "ai_error",

@@ -27,6 +27,13 @@ class SemanticEmbeddingResult:
     vector: list[float] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CaptionResult:
+    """Normalized output for an image description/caption."""
+
+    caption: str = ""
+
+
 class BaseFaceAnalyzer(ABC):
     """Abstract interface for face detection and face embedding extraction."""
 
@@ -56,4 +63,13 @@ class BaseSemanticEmbedder(ABC):
     @abstractmethod
     def embed_text(self, query: str) -> SemanticEmbeddingResult:
         """Compute a normalized vector embedding for a natural-language search query."""
+        raise NotImplementedError
+
+
+class BaseCaptionAnalyzer(ABC):
+    """Abstract interface for generating concise natural-language image captions."""
+
+    @abstractmethod
+    def describe(self, image_path: Path) -> CaptionResult:
+        """Generate a short description for an image."""
         raise NotImplementedError

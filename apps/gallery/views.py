@@ -36,6 +36,7 @@ from apps.gallery.serializers import (
     BulkFavoriteSerializer,
     BulkPhotoIdsSerializer,
     CheckHashesSerializer,
+    PersonClusterBulkDeleteSerializer,
     PersonClusterMergeSerializer,
     PersonClusterSerializer,
     PhotoReprocessSerializer,
@@ -659,7 +660,7 @@ class PersonClusterListView(generics.ListAPIView):
 
 
 class PersonClusterDetailView(APIView):
-    """Retrieve or rename a PersonCluster."""
+    """Retrieve, rename, or remove a PersonCluster and its detected faces."""
 
     def get(self, request, cluster_id):
         cluster = get_object_or_404(
@@ -703,6 +704,38 @@ class PersonClusterDetailView(APIView):
             photo_count=Count("faces__photo", distinct=True),
         ).get(id=cluster.id)
         return Response(PersonClusterSerializer(updated).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, cluster_id):
+        cluster = get_object_or_404(PersonCluster, id=cluster_id)
+        with transaction.atomic():
+            cluster.cover_face = None
+            cluster.save(update_fields=["cover_face"])
+            Face.objects.filter(cluster=cluster).delete()
+            cluster.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class PersonClusterBulkDeleteView(APIView):
+    """Remove multiple PersonClusters and their detected Face records (photos stay intact)."""
+
+    def post(self, request):
+        serializer = PersonClusterBulkDeleteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        cluster_ids = serializer.validated_data["cluster_ids"]
+
+        with transaction.atomic():
+            clusters_qs = PersonCluster.objects.filter(id__in=cluster_ids)
+            clusters_qs.update(cover_face=None)
+            deleted_faces, _ = Face.objects.filter(cluster_id__in=cluster_ids).delete()
+            deleted_clusters, _ = clusters_qs.delete()
+
+        return Response(
+            {
+                "deleted_count": deleted_clusters,
+                "deleted_faces": deleted_faces,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class PersonClusterMergeView(APIView):

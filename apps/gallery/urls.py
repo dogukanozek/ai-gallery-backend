@@ -10,6 +10,7 @@ from apps.gallery.views import (
     HealthCheckView,
     LibraryScanStatusView,
     LibraryScanTriggerView,
+    PersonClusterBulkDeleteView,
     PersonClusterDetailView,
     PersonClusterListView,
     PersonClusterMergeView,
@@ -109,6 +110,11 @@ urlpatterns = [
         "gallery/people/recluster/",
         PersonClusterReclusterView.as_view(),
         name="person-recluster",
+    ),
+    path(
+        "gallery/people/bulk-delete/",
+        PersonClusterBulkDeleteView.as_view(),
+        name="person-bulk-delete",
     ),
     path(
         "gallery/people/<uuid:cluster_id>/",

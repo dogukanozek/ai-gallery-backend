@@ -17,7 +17,7 @@ from apps.ai_pipeline.interfaces import (
     OCRResult,
     SemanticEmbeddingResult,
 )
-from apps.ai_pipeline.models import Face
+from apps.ai_pipeline.models import Face, PersonCluster
 from apps.ai_pipeline.registry import (
     get_face_analyzer,
     get_ocr_analyzer,
@@ -362,6 +362,45 @@ class FaceClusteringAndPeopleTests(TestCase):
         self.assertEqual(merge_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(merge_resp.json()["photo_count"], 3)
         self.assertEqual(PersonCluster.objects.count(), 1)
+
+    def test_delete_person_and_bulk_delete_preserve_photos(self):
+        p1 = self._create_photo("del1")
+        p2 = self._create_photo("del2")
+        p3 = self._create_photo("del3")
+
+        c1 = PersonCluster.objects.create(name="Temp1")
+        c2 = PersonCluster.objects.create(name="Temp2")
+        c3 = PersonCluster.objects.create(name="Temp3")
+
+        f1 = Face.objects.create(photo=p1, cluster=c1, bbox={}, embedding=[0.1] * 512, confidence=0.9)
+        f2 = Face.objects.create(photo=p2, cluster=c2, bbox={}, embedding=[0.2] * 512, confidence=0.9)
+        f3 = Face.objects.create(photo=p3, cluster=c3, bbox={}, embedding=[0.3] * 512, confidence=0.9)
+        c1.cover_face = f1
+        c1.save(update_fields=["cover_face"])
+        c2.cover_face = f2
+        c2.save(update_fields=["cover_face"])
+        c3.cover_face = f3
+        c3.save(update_fields=["cover_face"])
+
+        # Single delete removes cluster and its faces while keeping the Photo intact
+        del_resp = self.client.delete(f"/api/gallery/people/{c1.id}/")
+        self.assertEqual(del_resp.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(PersonCluster.objects.filter(id=c1.id).exists())
+        self.assertFalse(Face.objects.filter(id=f1.id).exists())
+        self.assertTrue(Photo.objects.filter(id=p1.id).exists())
+
+        # Bulk delete removes multiple clusters & faces while keeping Photos intact
+        bulk_resp = self.client.post(
+            "/api/gallery/people/bulk-delete/",
+            data={"cluster_ids": [str(c2.id), str(c3.id)]},
+            format="json",
+        )
+        self.assertEqual(bulk_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(bulk_resp.json()["deleted_count"], 2)
+        self.assertEqual(bulk_resp.json()["deleted_faces"], 2)
+        self.assertEqual(PersonCluster.objects.count(), 0)
+        self.assertEqual(Face.objects.count(), 0)
+        self.assertEqual(Photo.objects.count(), 3)
 
 
 class SemanticSearchAndSimilarFramesTests(TestCase):

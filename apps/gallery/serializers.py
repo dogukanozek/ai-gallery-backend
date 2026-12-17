@@ -232,3 +232,13 @@ class PersonClusterMergeSerializer(serializers.Serializer):
         allow_empty=False,
         max_length=100,
     )
+
+
+class PersonClusterBulkDeleteSerializer(serializers.Serializer):
+    """Validates a non-empty list of person cluster UUIDs for bulk removal."""
+
+    cluster_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        allow_empty=False,
+        max_length=200,
+    )

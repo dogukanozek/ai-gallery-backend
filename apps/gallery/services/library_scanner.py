@@ -102,6 +102,49 @@ IGNORED_DIR_NAMES = {
     "thumbnails",
     "temp",
     "tmp",
+    "dataset",
+    "datasets",
+    "roboflow",
+    "yolo",
+    "yolov5",
+    "yolov8",
+    "yolov11",
+    "coco",
+    "training_data",
+    "icons",
+    "sprites",
+    "textures",
+    "__macosx",
+}
+
+PROJECT_MARKER_NAMES = {
+    ".git",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "manage.py",
+    "cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "pubspec.yaml",
+    "cmakelists.txt",
+    "composer.json",
+    "gemfile",
+    "mix.exs",
+    "data.yaml",
+    "dataset.yaml",
+    ".ai-gallery-ignore",
+}
+
+SHALLOW_ROOT_NAMES = {
+    "desktop",
+    "masaüstü",
+    "masaustu",
+    "downloads",
+    "i̇ndirilenler",
+    "indirilenler",
 }
 
 _XDG_LINE_RE = re.compile(
@@ -329,38 +372,53 @@ def iter_candidate_images(
     *,
     storage_root: Path,
     min_file_bytes: int,
+    max_depth: int | None = None,
 ) -> Iterator[tuple[Path, os.stat_result]]:
     """Yield supported image files and their stat results recursively under root."""
     storage_root_resolved = storage_root.resolve(strict=False)
-    stack = [root]
+    stack: list[tuple[Path, int]] = [(root, 0)]
 
     while stack:
-        current_dir = stack.pop()
+        current_dir, depth = stack.pop()
         try:
             with os.scandir(current_dir) as entries:
-                for entry in entries:
-                    name = entry.name
-                    if not name or name.startswith("."):
-                        continue
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            child_dir = Path(entry.path)
-                            if not _should_skip_directory(
-                                child_dir, storage_root_resolved
-                            ):
-                                stack.append(child_dir)
-                        elif entry.is_file(follow_symlinks=False):
-                            ext = Path(name).suffix.lower()
-                            if ext not in SUPPORTED_IMAGE_EXTENSIONS:
-                                continue
-                            st = entry.stat(follow_symlinks=False)
-                            if st.st_size < min_file_bytes:
-                                continue
-                            yield Path(entry.path), st
-                    except OSError:
-                        continue
+                entry_list = list(entries)
         except OSError:
             continue
+
+        # Skip any subdirectory below root that is a software/code/dataset project
+        if depth > 0 and any(
+            entry.name.lower() in PROJECT_MARKER_NAMES for entry in entry_list
+        ):
+            continue
+
+        can_descend = max_depth is None or depth < max_depth
+        dir_images: list[tuple[Path, os.stat_result]] = []
+
+        for entry in entry_list:
+            name = entry.name
+            if not name or name.startswith("."):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if not can_descend:
+                        continue
+                    child_dir = Path(entry.path)
+                    if not _should_skip_directory(child_dir, storage_root_resolved):
+                        stack.append((child_dir, depth + 1))
+                elif entry.is_file(follow_symlinks=False):
+                    ext = Path(name).suffix.lower()
+                    if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_size < min_file_bytes:
+                        continue
+                    dir_images.append((Path(entry.path), st))
+            except OSError:
+                continue
+
+        for item in dir_images:
+            yield item
 
 
 def _build_relative_source_path(
@@ -511,13 +569,23 @@ def scan_local_library(
     }
     seen_paths: set[str] = set()
     reassigned_photo_ids: set[Any] = set()
+    pending_candidates: list[tuple[int, Path, os.stat_result, DiscoveredRoot]] = []
+
+    shallow_max_depth = int(getattr(settings, "LIBRARY_SCAN_SHALLOW_MAX_DEPTH", 2))
 
     try:
         for root in roots:
+            max_depth = (
+                shallow_max_depth
+                if _normalize_name(root.label) in SHALLOW_ROOT_NAMES
+                or _normalize_name(root.path.name) in SHALLOW_ROOT_NAMES
+                else None
+            )
             for file_path, st in iter_candidate_images(
                 root.path,
                 storage_root=storage.root,
                 min_file_bytes=min_bytes,
+                max_depth=max_depth,
             ):
                 path_str = str(file_path)
                 seen_paths.add(path_str)
@@ -532,78 +600,88 @@ def scan_local_library(
                     state["skipped"] += 1
                     continue
 
-                try:
-                    sha256 = storage.compute_file_sha256(file_path)
-                except OSError as exc:
-                    logger.warning("Could not read %s during scan: %s", path_str, exc)
-                    state["errors"] += 1
-                    continue
+                pending_candidates.append((st.st_mtime_ns, file_path, st, root))
 
-                rel_source = _build_relative_source_path(file_path, root, host_home)
-                existing_photo = Photo.objects.filter(sha256=sha256).first()
+        # Prioritize newest photos first so recent memories appear & process first
+        pending_candidates.sort(key=lambda item: item[0], reverse=True)
+        _save_scan_state(state)
 
-                if existing_photo is not None:
+        for idx, (_mtime_ns, file_path, st, root) in enumerate(
+            pending_candidates, start=1
+        ):
+            path_str = str(file_path)
+            try:
+                sha256 = storage.compute_file_sha256(file_path)
+            except OSError as exc:
+                logger.warning("Could not read %s during scan: %s", path_str, exc)
+                state["errors"] += 1
+                continue
+
+            rel_source = _build_relative_source_path(file_path, root, host_home)
+            existing_photo = Photo.objects.filter(sha256=sha256).first()
+
+            if existing_photo is not None:
+                if (
+                    existing_photo.source_type == Photo.SourceType.LOCAL_SCAN
+                    and existing_photo.file_path != path_str
+                    and not Path(existing_photo.file_path).exists()
+                ):
+                    existing_photo.file_path = path_str
+                    existing_photo.original_filename = file_path.name
+                    existing_photo.relative_source_path = rel_source
+                    existing_photo.file_size = st.st_size
+                    existing_photo.source_mtime_ns = st.st_mtime_ns
+                    existing_photo.save(
+                        update_fields=[
+                            "file_path",
+                            "original_filename",
+                            "relative_source_path",
+                            "file_size",
+                            "source_mtime_ns",
+                        ]
+                    )
+                    reassigned_photo_ids.add(existing_photo.id)
+                    state["updated"] += 1
+                else:
                     if (
                         existing_photo.source_type == Photo.SourceType.LOCAL_SCAN
-                        and existing_photo.file_path != path_str
-                        and not Path(existing_photo.file_path).exists()
+                        and existing_photo.file_path == path_str
+                        and existing_photo.source_mtime_ns != st.st_mtime_ns
                     ):
-                        existing_photo.file_path = path_str
-                        existing_photo.original_filename = file_path.name
-                        existing_photo.relative_source_path = rel_source
-                        existing_photo.file_size = st.st_size
-                        existing_photo.source_mtime_ns = st.st_mtime_ns
-                        existing_photo.save(
-                            update_fields=[
-                                "file_path",
-                                "original_filename",
-                                "relative_source_path",
-                                "file_size",
-                                "source_mtime_ns",
-                            ]
-                        )
-                        reassigned_photo_ids.add(existing_photo.id)
-                        state["updated"] += 1
-                    else:
-                        if (
-                            existing_photo.source_type == Photo.SourceType.LOCAL_SCAN
-                            and existing_photo.file_path == path_str
-                            and existing_photo.source_mtime_ns != st.st_mtime_ns
-                        ):
-                            Photo.objects.filter(id=existing_photo.id).update(
-                                source_mtime_ns=st.st_mtime_ns,
-                                file_size=st.st_size,
-                            )
-                        state["skipped"] += 1
-                    continue
-
-                try:
-                    with transaction.atomic():
-                        photo = Photo.objects.create(
-                            source_type=Photo.SourceType.LOCAL_SCAN,
-                            original_filename=file_path.name,
-                            relative_source_path=rel_source,
-                            file_path=path_str,
-                            sha256=sha256,
-                            file_size=st.st_size,
+                        Photo.objects.filter(id=existing_photo.id).update(
                             source_mtime_ns=st.st_mtime_ns,
-                            media_status=Photo.MediaStatus.PENDING,
-                            ai_status=Photo.AIStatus.PENDING,
+                            file_size=st.st_size,
                         )
-                        photo_id = str(photo.id)
-                        if enqueue_processing:
-                            transaction.on_commit(
-                                lambda pid=photo_id: process_uploaded_photo.delay(pid)
-                            )
-                    state["added"] += 1
-                except IntegrityError:
                     state["skipped"] += 1
-                except Exception as exc:
-                    logger.exception("Failed registering scanned photo %s", path_str)
-                    state["errors"] += 1
+                continue
 
-                if state["files_seen"] % 50 == 0:
-                    _save_scan_state(state)
+            try:
+                with transaction.atomic():
+                    photo = Photo.objects.create(
+                        source_type=Photo.SourceType.LOCAL_SCAN,
+                        original_filename=file_path.name,
+                        relative_source_path=rel_source,
+                        file_path=path_str,
+                        sha256=sha256,
+                        file_size=st.st_size,
+                        source_mtime_ns=st.st_mtime_ns,
+                        media_status=Photo.MediaStatus.PENDING,
+                        ai_status=Photo.AIStatus.PENDING,
+                    )
+                    photo_id = str(photo.id)
+                    if enqueue_processing:
+                        transaction.on_commit(
+                            lambda pid=photo_id: process_uploaded_photo.delay(pid)
+                        )
+                state["added"] += 1
+            except IntegrityError:
+                state["skipped"] += 1
+            except Exception as exc:
+                logger.exception("Failed registering scanned photo %s", path_str)
+                state["errors"] += 1
+
+            if idx % 25 == 0:
+                _save_scan_state(state)
 
         if should_prune and roots:
             active_root_paths = [r.path for r in roots if r.path.exists()]

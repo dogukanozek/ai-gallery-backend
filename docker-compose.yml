@@ -66,7 +66,7 @@ services:
   worker_ingest:
     build: .
     container_name: ai_gallery_worker_ingest
-    command: celery -A config worker -B -s /tmp/celerybeat-schedule -Q ingest_fast,celery --loglevel=info --concurrency=${CELERY_INGEST_CONCURRENCY:-4}
+    command: celery -A config worker -B -s /tmp/celerybeat-schedule -Q ingest_fast,celery --loglevel=info --concurrency=${CELERY_INGEST_CONCURRENCY:-2}
     environment:
       WORKER_ROLE: ingest
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
@@ -94,11 +94,11 @@ services:
   worker_faces:
     build: .
     container_name: ai_gallery_worker_faces
-    command: celery -A config worker -Q ai_faces,ai_inference --loglevel=info --concurrency=${CELERY_FACES_CONCURRENCY:-3}
+    command: celery -A config worker -Q ai_faces,ai_inference --loglevel=info --concurrency=${CELERY_FACES_CONCURRENCY:-1}
     environment:
       WORKER_ROLE: faces
-      OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
-      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-4}
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
       POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
@@ -124,11 +124,11 @@ services:
   worker_ocr:
     build: .
     container_name: ai_gallery_worker_ocr
-    command: celery -A config worker -Q ai_ocr --loglevel=info --concurrency=${CELERY_OCR_CONCURRENCY:-2}
+    command: celery -A config worker -Q ai_ocr --loglevel=info --concurrency=${CELERY_OCR_CONCURRENCY:-1}
     environment:
       WORKER_ROLE: ocr
-      OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
-      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-4}
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
       POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
@@ -153,4 +153,6 @@ services:
 
 volumes:
   postgres_data:
+    name: ai-gallery-backend_postgres_data
   redis_data:
+    name: ai-gallery-backend_redis_data

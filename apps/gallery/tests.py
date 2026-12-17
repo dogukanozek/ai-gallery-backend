@@ -734,3 +734,72 @@ class CrossPlatformLibraryScannerTests(TestCase):
                 self.assertIn("cmd-task-456", out.getvalue())
                 mock_cmd_delay.assert_called_once_with(force=True)
 
+    def test_scan_local_library_prioritizes_newest_photos_first(self):
+        import os
+
+        pictures = self.host_home / "Pictures"
+        pictures.mkdir()
+        old_path = pictures / "old.jpg"
+        new_path = pictures / "new.jpg"
+        old_path.write_bytes(_create_test_image_bytes(size=(800, 600)))
+        new_path.write_bytes(_create_test_image_bytes(size=(900, 600)))
+        os.utime(old_path, (1_600_000_000, 1_600_000_000))
+        os.utime(new_path, (1_700_000_000, 1_700_000_000))
+
+        storage = StorageService(root=self.storage_root)
+        dispatched_ids = []
+
+        with patch(
+            "apps.gallery.tasks.process_uploaded_photo.delay",
+            side_effect=lambda pid: dispatched_ids.append(pid),
+        ), patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                scan_local_library(
+                    host_home=self.host_home,
+                    extra_roots=[],
+                    storage=storage,
+                    min_file_bytes=100,
+                )
+
+        new_photo = Photo.objects.get(original_filename="new.jpg")
+        old_photo = Photo.objects.get(original_filename="old.jpg")
+        self.assertEqual(dispatched_ids, [str(new_photo.id), str(old_photo.id)])
+
+    def test_scan_skips_code_projects_datasets_and_deep_desktop_trees(self):
+        pictures = self.host_home / "Pictures"
+        desktop = self.host_home / "Desktop"
+        (pictures / "2024" / "Trip" / "Day1").mkdir(parents=True)
+        (desktop / "Album").mkdir(parents=True)
+        (desktop / "CodeApp").mkdir(parents=True)
+        (desktop / "CodeApp" / "package.json").write_text("{}", encoding="utf-8")
+        (desktop / "Yazilim" / "L1" / "L2" / "L3").mkdir(parents=True)
+
+        img = _create_test_image_bytes(size=(800, 600))
+        img2 = _create_test_image_bytes(size=(810, 600))
+        img3 = _create_test_image_bytes(size=(820, 600))
+        img4 = _create_test_image_bytes(size=(830, 600))
+        (pictures / "2024" / "Trip" / "Day1" / "deep_pic.jpg").write_bytes(img)
+        (desktop / "Album" / "desktop_pic.jpg").write_bytes(img2)
+        (desktop / "CodeApp" / "app_asset.png").write_bytes(img3)
+        (desktop / "Yazilim" / "L1" / "L2" / "L3" / "too_deep.jpg").write_bytes(img4)
+
+        storage = StorageService(root=self.storage_root)
+        with patch("apps.gallery.tasks.process_uploaded_photo.delay"), patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                result = scan_local_library(
+                    host_home=self.host_home,
+                    extra_roots=[],
+                    storage=storage,
+                    min_file_bytes=100,
+                )
+
+        self.assertEqual(result["added"], 2)
+        filenames = set(Photo.objects.values_list("original_filename", flat=True))
+        self.assertEqual(filenames, {"deep_pic.jpg", "desktop_pic.jpg"})
+

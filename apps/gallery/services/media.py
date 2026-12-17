@@ -1,4 +1,3 @@
-import io
 import logging
 from pathlib import Path
 from typing import Any
@@ -36,10 +35,7 @@ def _compute_blurhash_from_file(thumb_path: Path) -> str:
 
     raw_bytes = tiny.write_to_memory()
     pil_tiny = Image.frombytes("RGB", (tiny.width, tiny.height), raw_bytes)
-    buf = io.BytesIO()
-    pil_tiny.save(buf, format="PNG")
-    buf.seek(0)
-    return blurhash.encode(buf, x_components=4, y_components=3)
+    return blurhash.encode(pil_tiny, x_components=4, y_components=3)
 
 
 def _save_webp_vips_from_file(
@@ -121,19 +117,20 @@ def process_photo_media(photo_id: str, storage: StorageService | None = None) ->
     raw_preview = extract_raw_preview_bytes(original_path) if is_raw else None
 
     if raw_preview is not None:
-        _save_webp_vips_from_buffer(
-            raw_preview, thumb_300_abs, small_size, webp_quality
-        )
         thumb_1080 = _save_webp_vips_from_buffer(
             raw_preview, thumb_1080_abs, large_size, webp_quality
         )
+        _save_webp_vips_from_file(
+            thumb_1080_abs, thumb_300_abs, small_size, webp_quality
+        )
         width, height = _read_oriented_dimensions(original_path, exif_data, thumb_1080)
     else:
-        _save_webp_vips_from_file(
-            original_path, thumb_300_abs, small_size, webp_quality
-        )
+        # Decode full original once for 1080px WebP, then derive 300px WebP from it
         thumb_1080 = _save_webp_vips_from_file(
             original_path, thumb_1080_abs, large_size, webp_quality
+        )
+        _save_webp_vips_from_file(
+            thumb_1080_abs, thumb_300_abs, small_size, webp_quality
         )
         width, height = _read_oriented_dimensions(original_path, exif_data, thumb_1080)
 

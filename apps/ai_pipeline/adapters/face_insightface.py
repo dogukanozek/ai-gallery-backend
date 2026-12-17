@@ -38,6 +38,7 @@ class InsightFaceAnalyzer(BaseFaceAnalyzer):
             app = FaceAnalysis(
                 name=self.model_name,
                 root=self.model_root,
+                allowed_modules=["detection", "recognition"],
                 providers=["CPUExecutionProvider"],
             )
             app.prepare(ctx_id=-1, det_size=(self.det_size, self.det_size))

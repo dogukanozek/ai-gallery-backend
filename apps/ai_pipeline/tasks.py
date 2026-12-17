@@ -41,6 +41,19 @@ def cluster_faces_task() -> dict[str, int]:
         return assign_unclustered_faces()
 
 
+def _schedule_debounced_clustering() -> None:
+    """
+    Queue face clustering at most once per cooldown window during bulk imports
+    so individual photos do not flood the ai_faces queue with duplicate jobs.
+    """
+    try:
+        client = redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=1)
+        if client.set("ai_pipeline:cluster_faces_scheduled", "1", nx=True, ex=15):
+            cluster_faces_task.apply_async(countdown=10)
+    except Exception:
+        cluster_faces_task.delay()
+
+
 @shared_task(name="ai_pipeline.run_faces_for_photo", bind=True, max_retries=1)
 def run_faces_for_photo(self, photo_id: str) -> dict:
     """Run fast face detection (+ optional semantic embedding) on the ai_faces queue."""
@@ -64,7 +77,7 @@ def run_faces_for_photo(self, photo_id: str) -> dict:
         return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
 
     if result.get("faces_detected", 0) > 0:
-        cluster_faces_task.delay()
+        _schedule_debounced_clustering()
 
     return result
 

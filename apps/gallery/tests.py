@@ -803,3 +803,114 @@ class CrossPlatformLibraryScannerTests(TestCase):
         filenames = set(Photo.objects.values_list("original_filename", flat=True))
         self.assertEqual(filenames, {"deep_pic.jpg", "desktop_pic.jpg"})
 
+
+class DetailedGalleryFiltersTests(TestCase):
+    """Tests for date range, face count, orientation, folder, camera, and filter-options."""
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_detailed_photo_filters_and_filter_options(self):
+        from datetime import datetime, timezone as dt_timezone
+        from apps.ai_pipeline.models import Face
+
+        p_landscape = Photo.objects.create(
+            original_filename="mountain.jpg",
+            relative_source_path="Pictures/2025/mountain.jpg",
+            file_path="originals/11/mountain.jpg",
+            sha256="f1" * 32,
+            width=1920,
+            height=1080,
+            taken_at=datetime(2025, 6, 15, 14, 30, tzinfo=dt_timezone.utc),
+            exif_data={"Make": "Canon", "Model": "EOS R6"},
+        )
+        p_portrait = Photo.objects.create(
+            original_filename="duo.jpg",
+            relative_source_path="Pictures/2024/duo.jpg",
+            file_path="originals/22/duo.jpg",
+            sha256="f2" * 32,
+            width=1080,
+            height=1920,
+            taken_at=datetime(2024, 3, 10, 10, 0, tzinfo=dt_timezone.utc),
+            exif_data={"Make": "Apple", "Model": "iPhone 15"},
+        )
+        p_square = Photo.objects.create(
+            original_filename="group.jpg",
+            relative_source_path="Downloads/group.jpg",
+            file_path="originals/33/group.jpg",
+            sha256="f3" * 32,
+            width=1000,
+            height=1000,
+            taken_at=datetime(2025, 6, 15, 23, 45, tzinfo=dt_timezone.utc),
+            exif_data={"Make": "Apple", "Model": "iPhone 15"},
+        )
+
+        # 0 faces on p_landscape, 2 faces on p_portrait, 3 faces on p_square
+        for i in range(2):
+            Face.objects.create(photo=p_portrait, bbox={}, embedding=[0.1] * 512, confidence=0.9)
+        for i in range(3):
+            Face.objects.create(photo=p_square, bbox={}, embedding=[0.2] * 512, confidence=0.9)
+
+        # Date range inclusive through end of day
+        date_resp = self.client.get("/api/gallery/photos/?date_from=2025-06-15&date_to=2025-06-15")
+        self.assertEqual(date_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {item["id"] for item in date_resp.json()["results"]},
+            {str(p_landscape.id), str(p_square.id)},
+        )
+
+        # Face count exact = 2 and exact = 0 and min_faces = 2
+        exact2 = self.client.get("/api/gallery/photos/?face_count=2")
+        self.assertEqual(
+            [item["id"] for item in exact2.json()["results"]],
+            [str(p_portrait.id)],
+        )
+        exact0 = self.client.get("/api/gallery/photos/?face_count=0")
+        self.assertEqual(
+            [item["id"] for item in exact0.json()["results"]],
+            [str(p_landscape.id)],
+        )
+        min2 = self.client.get("/api/gallery/photos/?min_faces=2")
+        self.assertEqual(
+            {item["id"] for item in min2.json()["results"]},
+            {str(p_portrait.id), str(p_square.id)},
+        )
+
+        # Orientation filters
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/gallery/photos/?orientation=landscape").json()["results"]],
+            [str(p_landscape.id)],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/gallery/photos/?orientation=portrait").json()["results"]],
+            [str(p_portrait.id)],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/gallery/photos/?orientation=square").json()["results"]],
+            [str(p_square.id)],
+        )
+
+        # Folder and camera filters
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/gallery/photos/?folder=Downloads").json()["results"]],
+            [str(p_square.id)],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.client.get("/api/gallery/photos/?camera=Canon").json()["results"]],
+            [str(p_landscape.id)],
+        )
+
+        # Filter options endpoint
+        opts_resp = self.client.get("/api/gallery/filter-options/")
+        self.assertEqual(opts_resp.status_code, status.HTTP_200_OK)
+        opts = opts_resp.json()
+        self.assertEqual([y["year"] for y in opts["years"]], [2025, 2024])
+        self.assertEqual(
+            {f["folder"]: f["count"] for f in opts["folders"]},
+            {"Pictures": 2, "Downloads": 1},
+        )
+        self.assertEqual(
+            {c["camera"]: c["count"] for c in opts["cameras"]},
+            {"iPhone 15": 2, "EOS R6": 1},
+        )
+

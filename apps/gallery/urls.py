@@ -7,6 +7,7 @@ from apps.gallery.views import (
     CheckHashesView,
     FaceCropView,
     GalleryAIStatusView,
+    GalleryFilterOptionsView,
     HealthCheckView,
     LibraryScanStatusView,
     LibraryScanTriggerView,
@@ -63,6 +64,11 @@ urlpatterns = [
         "gallery/ai-status/",
         GalleryAIStatusView.as_view(),
         name="gallery-ai-status",
+    ),
+    path(
+        "gallery/filter-options/",
+        GalleryFilterOptionsView.as_view(),
+        name="gallery-filter-options",
     ),
     path(
         "gallery/library/status/",

@@ -2,16 +2,29 @@ import io
 import logging
 import mimetypes
 import uuid
+from datetime import datetime, time as dt_time, timezone as dt_timezone
 from pathlib import Path
 
 import redis
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Count, Q
-from django.db.models.functions import Coalesce
+from django.db.models import (
+    CharField,
+    Count,
+    F,
+    Func,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Value,
+)
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Coalesce, ExtractYear
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 from PIL import Image, ImageOps
 from pgvector.django import CosineDistance
 from rest_framework import generics, status
@@ -287,6 +300,37 @@ class PhotoUploadView(APIView):
         )
 
 
+def _parse_filter_datetime(raw_value: str | None, *, end_of_day: bool = False):
+    """Parse an ISO date or datetime query parameter into a timezone-aware datetime."""
+    cleaned = (raw_value or "").strip()
+    if not cleaned:
+        return None
+    d = parse_date(cleaned)
+    if d is not None:
+        return datetime.combine(
+            d,
+            dt_time.max if end_of_day else dt_time.min,
+            tzinfo=dt_timezone.utc,
+        )
+    dt = parse_datetime(cleaned)
+    if dt is not None:
+        if timezone.is_naive(dt):
+            return timezone.make_aware(dt, dt_timezone.utc)
+        return dt
+    return None
+
+
+def _parse_non_negative_int(raw_value: str | None) -> int | None:
+    cleaned = (raw_value or "").strip()
+    if not cleaned:
+        return None
+    try:
+        val = int(cleaned)
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
 class PhotoListView(generics.ListAPIView):
     """
     Unified cursor-paginated gallery endpoint combining semantic vector search,
@@ -387,6 +431,75 @@ class PhotoListView(generics.ListAPIView):
                         distinct=True,
                     )
                 ).filter(matched_person_count=len(set(person_ids)))
+
+        date_from = _parse_filter_datetime(
+            self.request.query_params.get("date_from"), end_of_day=False
+        )
+        if date_from is not None:
+            qs = qs.filter(effective_date__gte=date_from)
+
+        date_to = _parse_filter_datetime(
+            self.request.query_params.get("date_to"), end_of_day=True
+        )
+        if date_to is not None:
+            qs = qs.filter(effective_date__lte=date_to)
+
+        exact_faces = _parse_non_negative_int(
+            self.request.query_params.get("face_count")
+        )
+        min_faces = _parse_non_negative_int(
+            self.request.query_params.get("min_faces")
+        )
+        max_faces = _parse_non_negative_int(
+            self.request.query_params.get("max_faces")
+        )
+        if (
+            exact_faces is not None
+            or min_faces is not None
+            or max_faces is not None
+        ):
+            face_count_subquery = Coalesce(
+                Subquery(
+                    Face.objects.filter(photo_id=OuterRef("pk"))
+                    .order_by()
+                    .values("photo_id")
+                    .annotate(c=Count("id"))
+                    .values("c")[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            )
+            qs = qs.annotate(detected_face_count=face_count_subquery)
+            if exact_faces is not None:
+                qs = qs.filter(detected_face_count=exact_faces)
+            if min_faces is not None:
+                qs = qs.filter(detected_face_count__gte=min_faces)
+            if max_faces is not None:
+                qs = qs.filter(detected_face_count__lte=max_faces)
+
+        orientation = (
+            self.request.query_params.get("orientation") or ""
+        ).strip().lower()
+        if orientation == "landscape":
+            qs = qs.filter(width__isnull=False, height__isnull=False, width__gt=F("height"))
+        elif orientation == "portrait":
+            qs = qs.filter(width__isnull=False, height__isnull=False, height__gt=F("width"))
+        elif orientation == "square":
+            qs = qs.filter(width__isnull=False, height__isnull=False, width=F("height"))
+
+        folder = (self.request.query_params.get("folder") or "").strip().strip("/")
+        if folder:
+            qs = qs.filter(
+                Q(relative_source_path__istartswith=f"{folder}/")
+                | Q(relative_source_path__iexact=folder)
+            )
+
+        camera = (self.request.query_params.get("camera") or "").strip()
+        if camera:
+            qs = qs.filter(
+                Q(exif_data__Make__icontains=camera)
+                | Q(exif_data__Model__icontains=camera)
+            )
 
         return qs
 
@@ -1035,4 +1148,67 @@ class LibraryScanTriggerView(APIView):
                 ],
             },
             status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class GalleryFilterOptionsView(APIView):
+    """Return available years, top folders, and camera models for gallery filter UI."""
+
+    def get(self, request):
+        years = [
+            {"year": row["year"], "count": row["count"]}
+            for row in (
+                Photo.objects.annotate(effective_date=Coalesce("taken_at", "created_at"))
+                .annotate(year=ExtractYear("effective_date"))
+                .filter(year__isnull=False)
+                .values("year")
+                .annotate(count=Count("id"))
+                .order_by("-year")
+            )
+        ]
+
+        folders = [
+            {"folder": row["top_folder"], "count": row["count"]}
+            for row in (
+                Photo.objects.filter(relative_source_path__contains="/")
+                .annotate(
+                    top_folder=Func(
+                        F("relative_source_path"),
+                        Value("/"),
+                        Value(1),
+                        function="split_part",
+                        output_field=CharField(),
+                    )
+                )
+                .exclude(top_folder="")
+                .values("top_folder")
+                .annotate(count=Count("id"))
+                .order_by("-count")[:20]
+            )
+        ]
+
+        cameras = [
+            {"camera": row["camera_model"], "count": row["count"]}
+            for row in (
+                Photo.objects.annotate(
+                    camera_model=Coalesce(
+                        KeyTextTransform("Model", "exif_data"),
+                        KeyTextTransform("Make", "exif_data"),
+                    )
+                )
+                .filter(camera_model__isnull=False)
+                .exclude(camera_model="")
+                .values("camera_model")
+                .annotate(count=Count("id"))
+                .order_by("-count")[:20]
+            )
+        ]
+
+        return Response(
+            {
+                "years": years,
+                "folders": folders,
+                "cameras": cameras,
+            },
+            status=status.HTTP_200_OK,
         )

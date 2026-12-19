@@ -39,20 +39,23 @@ def warm_ai_models(role: str | None = None) -> list[str]:
             embedder._get_vision()
         warmed.append("semantic")
 
-    if target_role in ("faces", "ai") and getattr(settings, "AI_ENABLE_CAPTION", False):
+    if target_role in ("vlm", "ai") and (
+        getattr(settings, "VLM_ON_DEMAND_ENABLED", True)
+        or getattr(settings, "AI_ENABLE_CAPTION", False)
+    ):
         captioner = get_caption_analyzer()
         if hasattr(captioner, "_ensure_loaded"):
             captioner._ensure_loaded()
-        warmed.append("caption")
+        warmed.append("vlm")
 
     return warmed
 
 
 @worker_process_init.connect
 def on_worker_process_init(**kwargs) -> None:
-    """Warm AI models once when a faces/ocr/ai worker process boots."""
+    """Warm AI models once when a faces/ocr/vlm/ai worker process boots."""
     role = os.getenv("WORKER_ROLE", "")
-    if role not in ("faces", "ocr", "ai"):
+    if role not in ("faces", "ocr", "vlm", "ai"):
         return
     try:
         warmed = warm_ai_models(role=role)

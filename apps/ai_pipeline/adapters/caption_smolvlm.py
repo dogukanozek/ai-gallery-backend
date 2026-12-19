@@ -5,7 +5,11 @@ import numpy as np
 from django.conf import settings
 from PIL import Image, ImageOps
 
-from apps.ai_pipeline.interfaces import BaseCaptionAnalyzer, CaptionResult
+from apps.ai_pipeline.interfaces import (
+    BaseCaptionAnalyzer,
+    CaptionResult,
+    VLMVerificationResult,
+)
 
 
 class SmolVLM256Adapter(BaseCaptionAnalyzer):
@@ -14,6 +18,8 @@ class SmolVLM256Adapter(BaseCaptionAnalyzer):
     HuggingFaceTB/SmolVLM-256M-Instruct (vision_encoder_q4 + embed_tokens_int8 + decoder_model_merged_q4).
     """
 
+    model_name = "HuggingFaceTB/SmolVLM-256M-Instruct"
+    model_version = "q4-v1"
     IMAGE_SIZE = 512
     IMAGE_TOKEN_ID = 49190
     EOS_TOKEN_ID = 2
@@ -104,7 +110,7 @@ class SmolVLM256Adapter(BaseCaptionAnalyzer):
         pixel_mask = np.ones((1, 1, self.IMAGE_SIZE, self.IMAGE_SIZE), dtype=bool)
         return pixel_values, pixel_mask
 
-    def describe(self, image_path: Path) -> CaptionResult:
+    def _generate(self, image_path: Path, prompt: str, max_new_tokens: int | None = None) -> str:
         self._ensure_loaded()
         pixel_values, pixel_mask = self._preprocess_image(image_path)
         image_features = self._vision.run(
@@ -116,7 +122,7 @@ class SmolVLM256Adapter(BaseCaptionAnalyzer):
             "<|im_start|>User:", add_special_tokens=False
         ).ids
         suffix_ids = self._tokenizer.encode(
-            f"{self.DEFAULT_PROMPT}<end_of_utterance>\nAssistant:",
+            f"{prompt}<end_of_utterance>\nAssistant:",
             add_special_tokens=False,
         ).ids
         input_ids = np.asarray(
@@ -137,7 +143,8 @@ class SmolVLM256Adapter(BaseCaptionAnalyzer):
 
         generated_ids: list[int] = []
         cur_embeds = inputs_embeds
-        for _ in range(self.max_new_tokens):
+        budget = max_new_tokens or self.max_new_tokens
+        for _ in range(budget):
             outputs = self._decoder.run(
                 None,
                 {
@@ -162,5 +169,31 @@ class SmolVLM256Adapter(BaseCaptionAnalyzer):
             attention_mask = np.ones((1, total_len), dtype=np.int64)
             cur_pos = np.asarray([[total_len - 1]], dtype=np.int64)
 
-        caption = self._tokenizer.decode(generated_ids).strip()
+        return self._tokenizer.decode(generated_ids).strip()
+
+    def describe(self, image_path: Path) -> CaptionResult:
+        caption = self._generate(image_path, self.DEFAULT_PROMPT)
         return CaptionResult(caption=caption)
+
+    def verify_query(self, image_path: Path, query: str) -> VLMVerificationResult:
+        prompt = (
+            f"Does this image show or answer: {query}? "
+            "Start with Yes or No, then explain briefly."
+        )
+        answer = self._generate(image_path, prompt, max_new_tokens=40)
+        lowered = answer.lower().lstrip()
+        if lowered.startswith("yes"):
+            matches = True
+            confidence = 0.9
+        elif lowered.startswith("no"):
+            matches = False
+            confidence = 0.1
+        else:
+            matches = "yes" in lowered and "no" not in lowered[:12]
+            confidence = 0.65 if matches else 0.35
+        return VLMVerificationResult(
+            matches=matches,
+            answer=answer,
+            caption="",
+            confidence=confidence,
+        )

@@ -19,6 +19,8 @@ from apps.gallery.views import (
     PhotoBulkDeleteView,
     PhotoBulkFavoriteView,
     PhotoDetailView,
+    PhotoHybridSearchSessionView,
+    PhotoHybridSearchView,
     PhotoListView,
     PhotoOriginalView,
     PhotoReprocessView,
@@ -39,6 +41,16 @@ urlpatterns = [
         "gallery/photos/semantic-search/",
         PhotoSemanticSearchView.as_view(),
         name="photo-semantic-search",
+    ),
+    path(
+        "gallery/photos/hybrid-search/",
+        PhotoHybridSearchView.as_view(),
+        name="photo-hybrid-search",
+    ),
+    path(
+        "gallery/photos/hybrid-search/<str:session_id>/",
+        PhotoHybridSearchSessionView.as_view(),
+        name="photo-hybrid-search-session",
     ),
     path(
         "gallery/photos/similar/",

@@ -1,6 +1,8 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.search import SearchVector
 from django.db import models
 from pgvector.django import HnswIndex, VectorField
 
@@ -68,3 +70,48 @@ class Face(models.Model):
 
     def __str__(self) -> str:
         return f"Face {str(self.id)[:8]} on {self.photo_id}"
+
+
+class PhotoVLMCache(models.Model):
+    """
+    Versioned lazy VLM caption & VQA cache per photo.
+    Populated on demand (write-back) or during optional idle backfill so
+    photo uploads never block on VLM inference.
+    """
+
+    photo = models.OneToOneField(
+        "gallery.Photo",
+        primary_key=True,
+        on_delete=models.CASCADE,
+        related_name="vlm_cache",
+    )
+    model_name = models.CharField(max_length=128)
+    model_version = models.CharField(max_length=64, db_index=True)
+    caption = models.TextField(blank=True, default="")
+    caption_embedding = VectorField(dimensions=768, null=True, blank=True)
+    raw_answers = models.JSONField(default=dict, blank=True)
+    processed_at = models.DateTimeField(auto_now=True, db_index=True)
+
+    class Meta:
+        db_table = "photo_vlm_cache"
+        indexes = [
+            GinIndex(
+                fields=["caption"],
+                name="vlm_cache_caption_trgm_idx",
+                opclasses=["gin_trgm_ops"],
+            ),
+            GinIndex(
+                SearchVector("caption", config="simple"),
+                name="vlm_cache_caption_tsv_idx",
+            ),
+            HnswIndex(
+                name="vlm_cache_emb_hnsw_idx",
+                fields=["caption_embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"VLM Cache ({self.model_name}:{self.model_version}) for {self.photo_id}"

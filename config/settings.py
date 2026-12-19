@@ -132,11 +132,20 @@ AI_ENABLE_SEMANTIC = os.getenv("AI_ENABLE_SEMANTIC", "True").lower() in (
     "true",
     "yes",
 )
-AI_ENABLE_CAPTION = os.getenv("AI_ENABLE_CAPTION", "True").lower() in (
+AI_ENABLE_CAPTION = os.getenv("AI_ENABLE_CAPTION", "False").lower() in (
     "1",
     "true",
     "yes",
 )
+VLM_ON_DEMAND_ENABLED = os.getenv("VLM_ON_DEMAND_ENABLED", "True").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+VLM_MAX_CANDIDATES = int(os.getenv("VLM_MAX_CANDIDATES", "8"))
+VLM_CONFIDENCE_THRESHOLD = float(os.getenv("VLM_CONFIDENCE_THRESHOLD", "0.11"))
+SEARCH_SESSION_TTL_SECONDS = int(os.getenv("SEARCH_SESSION_TTL_SECONDS", "300"))
+RRF_K = int(os.getenv("RRF_K", "60"))
 OCR_DET_LIMIT_SIDE_LEN = int(os.getenv("OCR_DET_LIMIT_SIDE_LEN", "640"))
 
 AI_FACE_ADAPTER = os.getenv(
@@ -216,6 +225,7 @@ CELERY_TASK_QUEUES = (
     Queue("ai_faces"),
     Queue("ai_ocr"),
     Queue("ai_inference"),
+    Queue("vlm_on_demand"),
     Queue("celery"),
 )
 CELERY_TASK_DEFAULT_QUEUE = "ingest_fast"
@@ -226,6 +236,8 @@ CELERY_TASK_ROUTES = {
     "ai_pipeline.cluster_faces": {"queue": "ai_faces"},
     "ai_pipeline.run_ocr_for_photo": {"queue": "ai_ocr"},
     "ai_pipeline.run_for_photo": {"queue": "ai_inference"},
+    "ai_pipeline.run_vlm_on_demand": {"queue": "vlm_on_demand"},
+    "ai_pipeline.persist_vlm_cache": {"queue": "vlm_on_demand"},
 }
 CELERY_BEAT_SCHEDULE = (
     {

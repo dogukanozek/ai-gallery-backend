@@ -580,3 +580,185 @@ class SemanticSearchAndSimilarFramesTests(TestCase):
         self.assertEqual(PersonCluster.objects.count(), 1)
         f2.refresh_from_db()
         self.assertEqual(f2.cluster_id, named_cluster.id)
+
+
+class TwoPhaseHybridSearchTests(TestCase):
+    """Tests for Two-Phase Funnel Search (Intent Router, RRF, PhotoVLMCache, On-Demand VLM)."""
+
+    def setUp(self):
+        self.client = APIClient()
+
+    def test_parse_query_and_intent_routing(self):
+        from datetime import date
+        from apps.ai_pipeline.models import PersonCluster
+        from apps.ai_pipeline.search import (
+            INTENT_EXACT_FILTER,
+            INTENT_SEMANTIC_HYBRID,
+            INTENT_VLM_REASONING,
+            parse_query_and_intent,
+        )
+
+        PersonCluster.objects.create(name="Ahmet")
+
+        exact = parse_query_and_intent("2025 yazı Ahmet")
+        self.assertEqual(exact.intent, INTENT_EXACT_FILTER)
+        self.assertEqual(exact.date_from, date(2025, 6, 1))
+        self.assertEqual(exact.date_to, date(2025, 8, 31))
+        self.assertEqual(exact.person_names, ["Ahmet"])
+
+        hybrid = parse_query_and_intent("sahilde günbatımı")
+        self.assertEqual(hybrid.intent, INTENT_SEMANTIC_HYBRID)
+
+        reasoning = parse_query_and_intent("kırmızı kupanın yanındaki fişin tutarı neydi?")
+        self.assertEqual(reasoning.intent, INTENT_VLM_REASONING)
+
+    def test_rrf_prefers_multi_channel_consensus(self):
+        from apps.ai_pipeline.search import fuse_rrf
+
+        fused = fuse_rrf(
+            {
+                "visual_vec": ["only_vis", "other1", "other2", "both"],
+                "ocr_fts": ["only_ocr", "both"],
+            },
+            weights={"visual_vec": 1.0, "ocr_fts": 1.0},
+            k=60,
+        )
+        self.assertEqual(fused[0][0], "both")
+        self.assertEqual(set(fused[0][2]), {"visual_vec", "ocr_fts"})
+
+    def test_hybrid_search_api_rrf_and_conditional_vlm_dispatch(self):
+        from apps.ai_pipeline.models import PhotoVLMCache
+
+        vec_match = [1.0] + [0.0] * 767
+        vec_other = [0.0, 1.0] + [0.0] * 766
+
+        p1 = Photo.objects.create(
+            original_filename="receipt_red_mug.jpg",
+            file_path="originals/aa/receipt_red_mug.jpg",
+            sha256="a1" * 32,
+            ocr_text="TOTAL 450 TL",
+            semantic_embedding=vec_match,
+        )
+        PhotoVLMCache.objects.create(
+            photo=p1,
+            model_name="SmolVLM-256M-Instruct",
+            model_version="q4-v1",
+            caption="A receipt next to a red mug on a table.",
+        )
+        Photo.objects.create(
+            original_filename="unrelated.jpg",
+            file_path="originals/bb/unrelated.jpg",
+            sha256="b2" * 32,
+            semantic_embedding=vec_other,
+        )
+
+        class _QueryEmbedder(BaseSemanticEmbedder):
+            def embed_image(self, image_path: Path) -> SemanticEmbeddingResult:
+                return SemanticEmbeddingResult(vector=vec_match)
+
+            def embed_text(self, query: str) -> SemanticEmbeddingResult:
+                return SemanticEmbeddingResult(vector=vec_match)
+
+        # SEMANTIC_HYBRID without deep_vlm -> returns RRF immediately, VLM idle
+        with (
+            patch("apps.ai_pipeline.search.get_semantic_embedder", return_value=_QueryEmbedder()),
+            patch("apps.ai_pipeline.tasks.run_vlm_on_demand.delay") as mock_vlm_delay,
+        ):
+            resp = self.client.get("/api/gallery/photos/hybrid-search/?q=kırmızı%20kupa&min_similarity=0.5")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            data = resp.json()
+            self.assertEqual(data["intent"], "SEMANTIC_HYBRID")
+            self.assertEqual(data["vlm_status"], "idle")
+            self.assertEqual(data["results"][0]["id"], str(p1.id))
+            mock_vlm_delay.assert_not_called()
+
+        # VLM_REASONING -> returns RRF immediately and dispatches async vlm_on_demand
+        with (
+            patch("apps.ai_pipeline.search.get_semantic_embedder", return_value=_QueryEmbedder()),
+            patch("apps.ai_pipeline.tasks.run_vlm_on_demand.delay") as mock_vlm_delay,
+        ):
+            resp = self.client.get(
+                "/api/gallery/photos/hybrid-search/?q=kırmızı%20kupanın%20yanındaki%20fiş%20neydi?&min_similarity=0.5"
+            )
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            data = resp.json()
+            self.assertEqual(data["intent"], "VLM_REASONING")
+            self.assertEqual(data["vlm_status"], "pending")
+            self.assertIsNotNone(data["vlm_session_id"])
+            mock_vlm_delay.assert_called_once()
+
+    def test_vlm_on_demand_task_writes_cache_and_reranks(self):
+        import tempfile
+        from apps.ai_pipeline.interfaces import (
+            BaseCaptionAnalyzer,
+            CaptionResult,
+            VLMVerificationResult,
+        )
+        from apps.ai_pipeline.models import PhotoVLMCache
+        from apps.ai_pipeline.search import (
+            create_vlm_search_session,
+            get_vlm_search_session,
+        )
+        from apps.ai_pipeline.tasks import run_vlm_on_demand
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_miss_file = Path(tmp) / "miss.jpg"
+            p_hit_file = Path(tmp) / "hit.jpg"
+            p_miss_file.write_bytes(b"fake")
+            p_hit_file.write_bytes(b"fake")
+
+            p_miss = Photo.objects.create(
+                original_filename="miss.jpg",
+                file_path=str(p_miss_file),
+                sha256="c1" * 32,
+            )
+            p_hit = Photo.objects.create(
+                original_filename="hit.jpg",
+                file_path=str(p_hit_file),
+                sha256="c2" * 32,
+            )
+
+            class _FakeVLM(BaseCaptionAnalyzer):
+                model_name = "FakeVLM"
+                model_version = "test-v1"
+
+                def describe(self, image_path: Path) -> CaptionResult:
+                    return CaptionResult(caption=f"Caption for {image_path.name}")
+
+                def verify_query(self, image_path: Path, query: str) -> VLMVerificationResult:
+                    is_hit = image_path.name == "hit.jpg"
+                    return VLMVerificationResult(
+                        matches=is_hit,
+                        answer="Yes, red mug found." if is_hit else "No.",
+                        caption=f"Caption for {image_path.name}",
+                        confidence=0.92 if is_hit else 0.1,
+                    )
+
+            session_id = create_vlm_search_session(
+                query="red mug?",
+                intent="VLM_REASONING",
+                candidate_ids=[str(p_miss.id), str(p_hit.id)],
+                shortlist_ids=[str(p_miss.id), str(p_hit.id)],
+                parsed_meta={},
+            )
+
+            with (
+                override_settings(STORAGE_ROOT=Path(tmp), AI_ENABLE_SEMANTIC=False),
+                patch("apps.ai_pipeline.registry.get_caption_analyzer", return_value=_FakeVLM()),
+            ):
+                res = run_vlm_on_demand(
+                    session_id,
+                    "red mug?",
+                    [str(p_miss.id), str(p_hit.id)],
+                    [str(p_miss.id), str(p_hit.id)],
+                    "VLM_REASONING",
+                )
+
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["matched"], 1)
+            session = get_vlm_search_session(session_id)
+            self.assertEqual(session["status"], "completed")
+            # p_hit must be reranked ahead of p_miss!
+            self.assertEqual(session["photo_ids"][0], str(p_hit.id))
+            self.assertEqual(session["summary_answer"], "Yes, red mug found.")
+            self.assertTrue(PhotoVLMCache.objects.filter(photo=p_hit, model_version="test-v1").exists())

@@ -34,6 +34,16 @@ class CaptionResult:
     caption: str = ""
 
 
+@dataclass(frozen=True)
+class VLMVerificationResult:
+    """Normalized output for on-demand VLM verification / VQA on a candidate image."""
+
+    matches: bool = False
+    answer: str = ""
+    caption: str = ""
+    confidence: float = 0.0
+
+
 class BaseFaceAnalyzer(ABC):
     """Abstract interface for face detection and face embedding extraction."""
 
@@ -67,9 +77,22 @@ class BaseSemanticEmbedder(ABC):
 
 
 class BaseCaptionAnalyzer(ABC):
-    """Abstract interface for generating concise natural-language image captions."""
+    """Abstract interface for VLM captioning and on-demand visual verification."""
+
+    model_name: str = "unknown"
+    model_version: str = "v1"
 
     @abstractmethod
     def describe(self, image_path: Path) -> CaptionResult:
         """Generate a short description for an image."""
         raise NotImplementedError
+
+    def verify_query(self, image_path: Path, query: str) -> VLMVerificationResult:
+        """Verify whether an image satisfies a natural-language query or question."""
+        cap = self.describe(image_path).caption
+        return VLMVerificationResult(
+            matches=bool(cap),
+            answer=cap,
+            caption=cap,
+            confidence=0.5 if cap else 0.0,
+        )

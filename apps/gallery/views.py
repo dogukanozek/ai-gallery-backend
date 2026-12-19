@@ -1049,6 +1049,260 @@ class PhotoSemanticSearchView(APIView):
         )
 
 
+def _apply_common_user_filters(qs, params):
+    """Apply standard gallery sidebar/toolbar filters to a Photo queryset."""
+    favorite_param = params.get("favorite")
+    if favorite_param in ("true", "1", "yes"):
+        qs = qs.filter(is_favorite=True)
+    elif favorite_param in ("false", "0", "no"):
+        qs = qs.filter(is_favorite=False)
+
+    has_text_param = params.get("has_text")
+    if has_text_param in ("true", "1", "yes"):
+        qs = qs.filter(has_text=True)
+    elif has_text_param in ("false", "0", "no"):
+        qs = qs.filter(has_text=False)
+
+    has_faces_param = params.get("has_faces")
+    if has_faces_param in ("true", "1", "yes"):
+        qs = qs.filter(faces__isnull=False).distinct()
+    elif has_faces_param in ("false", "0", "no"):
+        qs = qs.filter(faces__isnull=True)
+
+    persons_param = (params.get("persons") or "").strip()
+    if persons_param:
+        person_ids = [p.strip() for p in persons_param.split(",") if p.strip()]
+        for pid in person_ids:
+            try:
+                uuid.UUID(pid)
+            except ValueError:
+                return qs.none()
+            qs = qs.filter(faces__cluster_id=pid)
+        qs = qs.distinct()
+
+    album_id = (params.get("album") or "").strip()
+    if album_id:
+        try:
+            uuid.UUID(album_id)
+            qs = qs.filter(albums__id=album_id)
+        except ValueError:
+            return qs.none()
+
+    folder_param = (params.get("folder") or "").strip()
+    if folder_param:
+        qs = qs.filter(relative_source_path__icontains=folder_param)
+
+    date_from = (params.get("date_from") or "").strip()
+    if date_from:
+        parsed_dt = parse_datetime(date_from)
+        if parsed_dt is None:
+            parsed_d = parse_date(date_from)
+            if parsed_d is not None:
+                parsed_dt = datetime.combine(parsed_d, dt_time.min, tzinfo=dt_timezone.utc)
+        if parsed_dt is not None:
+            if timezone.is_naive(parsed_dt):
+                parsed_dt = timezone.make_aware(parsed_dt, dt_timezone.utc)
+            qs = qs.filter(effective_date__gte=parsed_dt)
+
+    date_to = (params.get("date_to") or "").strip()
+    if date_to:
+        parsed_dt = parse_datetime(date_to)
+        if parsed_dt is None:
+            parsed_d = parse_date(date_to)
+            if parsed_d is not None:
+                parsed_dt = datetime.combine(parsed_d, dt_time.max, tzinfo=dt_timezone.utc)
+        if parsed_dt is not None:
+            if timezone.is_naive(parsed_dt):
+                parsed_dt = timezone.make_aware(parsed_dt, dt_timezone.utc)
+            qs = qs.filter(effective_date__lte=parsed_dt)
+
+    return qs
+
+
+class PhotoHybridSearchView(APIView):
+    """
+    Two-phase funnel search (Write-Time cheap indexes -> Read-Time Intent + Hard SQL Filter
+    + 4-channel Hybrid Retrieval + RRF -> Async Conditional On-Demand VLM + Lazy Cache).
+    """
+
+    def get(self, request):
+        from apps.ai_pipeline.search import (
+            INTENT_EXACT_FILTER,
+            INTENT_VLM_REASONING,
+            apply_parsed_hard_filters,
+            create_vlm_search_session,
+            parse_query_and_intent,
+            run_hybrid_retrieval,
+        )
+        from apps.ai_pipeline.tasks import run_vlm_on_demand
+
+        query = (request.query_params.get("q") or "").strip()
+        if not query:
+            return Response(
+                {"detail": "Query parameter 'q' is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            limit = min(max(1, int(request.query_params.get("limit", 30))), 100)
+        except (TypeError, ValueError):
+            limit = 30
+
+        deep_vlm = request.query_params.get("deep_vlm", "false").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        min_sim_raw = request.query_params.get("min_similarity")
+        min_similarity = None
+        if min_sim_raw is not None:
+            try:
+                min_similarity = float(min_sim_raw)
+            except (TypeError, ValueError):
+                min_similarity = None
+
+        # Stage 1: Parse structured filters & classify intent
+        parsed = parse_query_and_intent(query)
+
+        # Stage 2: Hard SQL pre-filtering
+        qs = Photo.objects.annotate(effective_date=Coalesce("taken_at", "created_at"))
+        qs = _apply_common_user_filters(qs, request.query_params)
+        qs = apply_parsed_hard_filters(qs, parsed)
+
+        if parsed.intent == INTENT_EXACT_FILTER:
+            photos = list(qs.order_by("-effective_date", "-id")[:limit])
+            serialized = PhotoSerializer(photos, many=True).data
+            return Response(
+                {
+                    "query": query,
+                    "intent": parsed.intent,
+                    "parsed": parsed.to_metadata(),
+                    "vlm_status": "idle",
+                    "vlm_session_id": None,
+                    "vlm_answer": None,
+                    "results": serialized,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        # Stage 3 & 4: Multi-channel retrieval + RRF fusion
+        candidates, _ = run_hybrid_retrieval(
+            qs,
+            parsed,
+            min_similarity=min_similarity,
+            top_k=limit,
+        )
+        candidate_ids = [c.photo_id for c in candidates]
+        photos_by_id = {
+            str(p.id): p for p in Photo.objects.filter(id__in=candidate_ids)
+        }
+        ordered_photos = [
+            photos_by_id[cid] for cid in candidate_ids if cid in photos_by_id
+        ]
+        cand_map = {c.photo_id: c for c in candidates}
+
+        serialized = PhotoSerializer(ordered_photos, many=True).data
+        for item in serialized:
+            c = cand_map.get(item["id"])
+            if c is not None:
+                item["similarity"] = c.visual_sim
+                item["rrf_score"] = c.rrf_score
+                item["match_channels"] = c.channels
+
+        # Stage 5: Conditional Async On-Demand VLM (only for reasoning or explicit deep_vlm)
+        vlm_enabled = getattr(settings, "VLM_ON_DEMAND_ENABLED", True)
+        max_vlm = int(getattr(settings, "VLM_MAX_CANDIDATES", 8))
+        top_sim = max((c.visual_sim for c in candidates[:3]), default=0.0)
+        low_conf_threshold = float(getattr(settings, "VLM_CONFIDENCE_THRESHOLD", 0.11))
+
+        should_run_vlm = (
+            vlm_enabled
+            and len(candidate_ids) > 0
+            and (
+                parsed.intent == INTENT_VLM_REASONING
+                or deep_vlm
+                or (deep_vlm and top_sim < low_conf_threshold)
+            )
+        )
+
+        vlm_session_id = None
+        vlm_status = "idle"
+        if should_run_vlm:
+            shortlist = candidate_ids[:max_vlm]
+            vlm_session_id = create_vlm_search_session(
+                query=parsed.residual_query or query,
+                intent=parsed.intent,
+                candidate_ids=candidate_ids,
+                shortlist_ids=shortlist,
+                parsed_meta=parsed.to_metadata(),
+            )
+            vlm_status = "pending"
+            run_vlm_on_demand.delay(
+                vlm_session_id,
+                parsed.residual_query or query,
+                shortlist,
+                candidate_ids,
+                parsed.intent,
+            )
+
+        return Response(
+            {
+                "query": query,
+                "intent": parsed.intent,
+                "parsed": parsed.to_metadata(),
+                "vlm_status": vlm_status,
+                "vlm_session_id": vlm_session_id,
+                "vlm_answer": None,
+                "results": serialized,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PhotoHybridSearchSessionView(APIView):
+    """Poll Redis session for async Stage 5 on-demand VLM reranking & explanation."""
+
+    def get(self, request, session_id: str):
+        from apps.ai_pipeline.search import get_vlm_search_session
+
+        session = get_vlm_search_session(session_id)
+        if session is None:
+            return Response(
+                {"detail": "Search session not found or expired."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        photo_ids = session.get("photo_ids") or []
+        vlm_details = session.get("vlm_details") or {}
+        photos_by_id = {
+            str(p.id): p for p in Photo.objects.filter(id__in=photo_ids)
+        }
+        ordered_photos = [photos_by_id[pid] for pid in photo_ids if pid in photos_by_id]
+        serialized = PhotoSerializer(ordered_photos, many=True).data
+        for item in serialized:
+            detail = vlm_details.get(item["id"])
+            if detail:
+                item["vlm_match"] = detail.get("matches")
+                item["vlm_answer"] = detail.get("answer")
+                item["vlm_confidence"] = detail.get("confidence")
+
+        return Response(
+            {
+                "session_id": session_id,
+                "status": session.get("status", "pending"),
+                "query": session.get("query", ""),
+                "intent": session.get("intent", ""),
+                "parsed": session.get("parsed", {}),
+                "vlm_used": bool(session.get("vlm_used", False)),
+                "vlm_answer": session.get("summary_answer"),
+                "matched_count": session.get("matched_count", 0),
+                "error": session.get("error", ""),
+                "results": serialized,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 def _compute_dhash_bits(image_path: Path) -> int | None:
     """Compute a 64-bit difference hash (dHash) for fast perceptual similarity."""
     if not image_path.exists():

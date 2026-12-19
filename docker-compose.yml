@@ -151,6 +151,37 @@ services:
       redis:
         condition: service_healthy
 
+  worker_vlm:
+    build: .
+    container_name: ai_gallery_worker_vlm
+    command: celery -A config worker -Q vlm_on_demand --loglevel=info --concurrency=1
+    environment:
+      WORKER_ROLE: vlm
+      USE_TF: "0"
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      STORAGE_ROOT: ${STORAGE_ROOT:-/app/storage}
+      HOST_HOME_ROOT: ${HOST_HOME_ROOT:-/host_home}
+    volumes:
+      - .:/app
+      - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
 volumes:
   postgres_data:
     name: ai-gallery-backend_postgres_data

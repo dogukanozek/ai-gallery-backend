@@ -265,6 +265,12 @@ class RapidOCRAndSearchTests(TestCase):
             "Hello world\nTel: (212)699 20 20\nFooter note",
         )
 
+        # Standalone 2-3 char fragments or single symbols should not count as text
+        self.assertEqual(format_ocr_results([[None, "OK", 0.99]], min_confidence=0.5), "")
+        self.assertEqual(format_ocr_results([[None, "abc", 0.99]], min_confidence=0.5), "")
+        self.assertEqual(format_ocr_results([[None, "•", 0.99]], min_confidence=0.5), "")
+        self.assertEqual(format_ocr_results([[None, "a b c", 0.99]], min_confidence=0.5), "")
+
 
 class FaceClusteringAndPeopleTests(TestCase):
     """Tests for Phase 6 InsightFace adapter, pgvector clustering, people APIs, and ?persons= filter."""

@@ -9,6 +9,7 @@ from apps.ai_pipeline.interfaces import BaseOCRAnalyzer, OCRResult
 
 _MULTI_SPACE_RE = re.compile(r"[ \t]+")
 _HAS_ALNUM_RE = re.compile(r"\w", re.UNICODE)
+_MIN_DOCUMENT_ALNUM_CHARS = 4
 
 
 def _normalize_ocr_text(raw: Any) -> str:
@@ -26,6 +27,17 @@ def _is_noise_fragment(text: str, score: float, min_confidence: float) -> bool:
     if len(text) == 1 and not text.isdigit() and score < max(min_confidence, 0.8):
         return True
     return False
+
+
+def _is_meaningful_ocr_text(text: str) -> bool:
+    """
+    Reject OCR outputs that are only a single symbol or 2-3 stray characters
+    so photos with tiny UI artifacts/logos aren't marked as has_text=True.
+    """
+    alnum_chars = [ch for ch in text if ch.isalnum()]
+    if len(alnum_chars) < _MIN_DOCUMENT_ALNUM_CHARS:
+        return False
+    return any(sum(1 for ch in tok if ch.isalnum()) >= 2 for tok in text.split())
 
 
 def _parse_bbox_metrics(bbox: Any) -> tuple[float, float, float] | None:
@@ -108,7 +120,10 @@ def format_ocr_results(result: Any, min_confidence: float = 0.5) -> str:
             lines.append(line)
 
     lines.extend(without_bbox)
-    return "\n".join(lines).strip()
+    combined = "\n".join(lines).strip()
+    if not _is_meaningful_ocr_text(combined):
+        return ""
+    return combined
 
 
 class RapidOCRAnalyzer(BaseOCRAnalyzer):

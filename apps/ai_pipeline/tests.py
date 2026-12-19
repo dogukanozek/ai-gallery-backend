@@ -241,6 +241,30 @@ class RapidOCRAndSearchTests(TestCase):
         self.assertEqual(search_resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(search_resp.json()["results"]), 1)
 
+    def test_format_ocr_results_groups_lines_normalizes_and_filters_noise(self):
+        from apps.ai_pipeline.adapters.ocr_rapid import format_ocr_results
+
+        raw = [
+            # Line 1 out of horizontal order
+            [[[120, 10], [220, 10], [220, 30], [120, 30]], "world", 0.95],
+            [[[10, 12], [90, 12], [90, 32], [10, 32]], "Hello", 0.98],
+            # Pure punctuation & weak 1-char noise
+            [[[250, 12], [260, 12], [260, 30], [250, 30]], "·", 0.99],
+            [[[270, 12], [280, 12], [280, 30], [270, 30]], "i", 0.6],
+            # Low-confidence token should be dropped
+            [[[10, 45], [80, 45], [80, 65], [10, 65]], "ghost", 0.2],
+            # Line 2 with fullwidth parenthesis and extra spaces
+            [[[10, 60], [240, 60], [240, 82], [10, 82]], "Tel:  (212）699 20 20", 0.92],
+            # Item without valid bbox falls back cleanly at the end
+            [None, "Footer note", 0.85],
+        ]
+
+        formatted = format_ocr_results(raw, min_confidence=0.5)
+        self.assertEqual(
+            formatted,
+            "Hello world\nTel: (212)699 20 20\nFooter note",
+        )
+
 
 class FaceClusteringAndPeopleTests(TestCase):
     """Tests for Phase 6 InsightFace adapter, pgvector clustering, people APIs, and ?persons= filter."""

@@ -1,9 +1,114 @@
+import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from django.conf import settings
 
 from apps.ai_pipeline.interfaces import BaseOCRAnalyzer, OCRResult
+
+_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+_HAS_ALNUM_RE = re.compile(r"\w", re.UNICODE)
+
+
+def _normalize_ocr_text(raw: Any) -> str:
+    """Normalize fullwidth punctuation and collapse excess horizontal whitespace."""
+    text = unicodedata.normalize("NFKC", str(raw or ""))
+    return _MULTI_SPACE_RE.sub(" ", text).strip()
+
+
+def _is_noise_fragment(text: str, score: float, min_confidence: float) -> bool:
+    """Filter empty tokens, pure punctuation symbols, and weak 1-char artifacts."""
+    if not text or score < min_confidence:
+        return True
+    if not _HAS_ALNUM_RE.search(text):
+        return True
+    if len(text) == 1 and not text.isdigit() and score < max(min_confidence, 0.8):
+        return True
+    return False
+
+
+def _parse_bbox_metrics(bbox: Any) -> tuple[float, float, float] | None:
+    """Return (x_min, y_center, height) from a 4-point OCR polygon, or None."""
+    if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+        return None
+    try:
+        xs = [float(pt[0]) for pt in bbox]
+        ys = [float(pt[1]) for pt in bbox]
+    except (TypeError, ValueError, IndexError):
+        return None
+    x_min = min(xs)
+    y_min = min(ys)
+    y_max = max(ys)
+    height = max(1.0, y_max - y_min)
+    y_center = (y_min + y_max) / 2.0
+    return (x_min, y_center, height)
+
+
+def format_ocr_results(result: Any, min_confidence: float = 0.5) -> str:
+    """
+    Clean, filter, and spatially reconstruct readable lines from RapidOCR output.
+
+    RapidOCR returns items shaped as [bbox, text, score]. Without grouping,
+    multi-column text or split words end up as scattered single-word lines.
+    """
+    if not result:
+        return ""
+
+    with_bbox: list[tuple[float, float, float, str]] = []
+    without_bbox: list[str] = []
+
+    for item in result:
+        if not isinstance(item, (list, tuple)) or len(item) < 3:
+            continue
+        text = _normalize_ocr_text(item[1])
+        try:
+            score = float(item[2])
+        except (TypeError, ValueError):
+            score = 0.0
+        if _is_noise_fragment(text, score, min_confidence):
+            continue
+
+        metrics = _parse_bbox_metrics(item[0])
+        if metrics is None:
+            without_bbox.append(text)
+        else:
+            x_min, y_center, height = metrics
+            with_bbox.append((x_min, y_center, height, text))
+
+    # Sort top-to-bottom, then left-to-right before clustering into lines
+    with_bbox.sort(key=lambda entry: (entry[1], entry[0]))
+
+    line_clusters: list[dict[str, Any]] = []
+    for x_min, y_center, height, text in with_bbox:
+        placed = False
+        if line_clusters:
+            last = line_clusters[-1]
+            tolerance = 0.55 * max(height, last["avg_height"])
+            if abs(y_center - last["y_center"]) <= tolerance:
+                count = len(last["items"])
+                last["items"].append((x_min, text))
+                last["y_center"] = (last["y_center"] * count + y_center) / (count + 1)
+                last["avg_height"] = (last["avg_height"] * count + height) / (count + 1)
+                placed = True
+        if not placed:
+            line_clusters.append(
+                {
+                    "y_center": y_center,
+                    "avg_height": height,
+                    "items": [(x_min, text)],
+                }
+            )
+
+    lines: list[str] = []
+    for cluster in line_clusters:
+        cluster["items"].sort(key=lambda pair: pair[0])
+        line = " ".join(text for _, text in cluster["items"]).strip()
+        if line:
+            lines.append(line)
+
+    lines.extend(without_bbox)
+    return "\n".join(lines).strip()
 
 
 class RapidOCRAnalyzer(BaseOCRAnalyzer):
@@ -34,20 +139,5 @@ class RapidOCRAnalyzer(BaseOCRAnalyzer):
         engine = self._get_engine()
         # Images are already EXIF-oriented by pyvips, so skip the angle classifier
         result, _ = engine(str(image_path), use_det=True, use_cls=False, use_rec=True)
-        if not result:
-            return OCRResult(has_text=False, text="")
-
-        lines: list[str] = []
-        for item in result:
-            if not isinstance(item, (list, tuple)) or len(item) < 3:
-                continue
-            text = str(item[1] or "").strip()
-            try:
-                score = float(item[2])
-            except (TypeError, ValueError):
-                score = 0.0
-            if text and score >= self.min_confidence:
-                lines.append(text)
-
-        combined = "\n".join(lines).strip()
+        combined = format_ocr_results(result, min_confidence=self.min_confidence)
         return OCRResult(has_text=bool(combined), text=combined)

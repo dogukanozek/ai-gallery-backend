@@ -17,11 +17,12 @@
 - **Tek Seferde Streaming Thumbnail & BlurHash:** `pyvips` (`libvips`) ile orijinal görsel yalnızca bir kez okunarak `1080px` WebP üretilir; `300px` ızgara küçük resmi ve `BlurHash` yer tutucusu bu önizlemeden türetilir.
 - **Kalıcı EXIF ve RAW Önizleme:** Worker ömrü boyunca açık kalan `PyExifTool` (`-stay_open True`) ile hızlı EXIF okuma ve RAW dosyalardan gömülü JPEG önizleme çıkarma.
 - **Yüz Tespiti ve Kişi Kümeleme (`InsightFace` + `pgvector` HNSW):**
-  - `buffalo_sc@480` ve `allowed_modules=["detection", "recognition"]` ile düşük RAM ve yüksek CPU hızı.
-  - Kişi isimlendirme, birden fazla kişiyi birleştirme, *"Seçili kişilerin birlikte olduğu kareler"* filtresi, istenmeyen yüz/kişi kümelerini fotoğraflara dokunmadan tekli veya toplu silme.
+  - Varsayılan `buffalo_l@640` ve `allowed_modules=["detection", "recognition"]` (hızlı CPU modu için `buffalo_sc@480` seçilebilir).
+  - Normalize `PersonCluster.centroid` vektörü + HNSW indeksi ve toplu NumPy kosinüs eşleştirmesi; yeniden işleme (`reprocess`) sırasında mevcut kişi etiketlerini ve `cover_face` referanslarını bbox IoU ile korur.
+  - Kişi isimlendirme, birden fazla kişiyi birleştirme (deadlock korumalı), *"Seçili kişilerin birlikte olduğu kareler"* filtresi, istenmeyen yüz/kişi kümelerini fotoğraflara dokunmadan tekli veya toplu silme.
   - Kullanıcı dostu **Regroup Faces** ön ayarları (**Strict**, **Balanced**, **Flexible**) ve isimlendirilmiş kişileri koruma seçeneği.
 - **Görsel İçi Metin (OCR) Arama (`RapidOCR` + PostgreSQL `GIN`):** Ekran görüntülerindeki, belgelerdeki ve tabelalardaki metinleri çıkarır; Lightbox yan panelinde kopyalanabilir metin olarak sunar.
-- **Anlamsal Arama & Benzer Kare Temizliği (`FastEmbed` CLIP):** İsteğe bağlı (`AI_ENABLE_SEMANTIC=True`) doğal dil görsel araması ve ardışık benzer kareleri yan yana kıyaslayıp toplu temizleme ekranı.
+- **Anlamsal Arama, On-Demand VLM & Benzer Kare Temizliği (`SigLIP2` 768-d + `SmolVLM-256M`):** Varsayılan açık (`AI_ENABLE_SEMANTIC=True`) 768 boyutlu çok dilli SigLIP2 embedding üretimi, 4 kanallı RRF hibrit arama (`visual_vec`, `ocr_fts`, `caption_fts`, `caption_vec`), isteğe bağlı asenkron **Deep Search** (`SmolVLM-256M-Instruct` doğrulama + versiyonlu önbellek) ve ön hesaplanmış `dhash_hex` destekli benzer kare temizliği. *(Not: 512-d `FastEmbedCLIPAdapter` mevcut 768-d `semantic_embedding` şemasıyla uyumsuzdur.)*
 
 ### Modern Galeri Arayüzü
 - **Sanal Izgara (`@tanstack/react-virtual`):** Binlerce fotoğrafı tarihe göre gruplanmış biçimde, `BlurHash` önizlemeleriyle tarayıcıyı dondurmadan listeler.
@@ -56,7 +57,7 @@ flowchart LR
 | **Backend** | Python 3.12, Django 5.1.4, Django REST Framework 3.15.2, Gunicorn |
 | **Veritabanı & Kuyruk** | PostgreSQL 16 + `pgvector` 0.3.6 (`HNSW` & `GIN`), Redis 7, Celery 5.4.0 (+ Beat) |
 | **Medya İşleme** | `pyvips` (`libvips`), `PyExifTool`, `Pillow`, `blurhash-python` |
-| **AI / ML (ONNX CPU)** | `insightface` 0.7.3 (`buffalo_sc`), `rapidocr-onnxruntime` 1.4.4, `fastembed` 0.10.0 (`CLIP ViT-B-32`) |
+| **AI / ML (ONNX CPU)** | `insightface` 0.7.3 (`buffalo_l@640`), `rapidocr-onnxruntime` 1.4.4, `SigLIP2` (`768-d` ONNX int8), `SmolVLM-256M-Instruct` (on-demand q4 ONNX) |
 | **Frontend** | React 18.3, Vite 6, `@tanstack/react-query` 5, `@tanstack/react-virtual` 3, Axios, `blurhash` |
 | **Altyapı** | Docker & Docker Compose v2 |
 
@@ -136,7 +137,7 @@ docker compose --profile prod up -d
 - **Windows (PowerShell / CMD):** `%USERPROFILE%` otomatik bağlanır.
 - **Özel bir kök klasör bağlamak isterseniz:** `HOST_HOME=/yol/fotograflar docker compose up -d` şeklinde ezebilirsiniz.
 
-Backend ayağa kalktığında `python manage.py migrate` ve `python manage.py scan_library --enqueue` otomatik çalışır; ardından `worker_ingest` içindeki Celery Beat belirlenen aralıklarla (`AUTO_SCAN_INTERVAL_SECONDS=300`) yeni fotoğrafları izlemeye devam eder.
+Ayrı bir `migrate` init servisi veritabanı migrasyonlarını worker'lardan önce tamamlar (`service_completed_successfully`); ardından `backend` açılışta `python manage.py scan_library --enqueue` çalıştırır ve `worker_ingest` içindeki Celery Beat belirlenen aralıklarla (`AUTO_SCAN_INTERVAL_SECONDS=300`) yeni/yerinde değişmiş fotoğrafları ve retry limitli (`media_retry_count`) hatalı kayıtları izlemeye devam eder.
 
 ### 3. Servisleri Durdurma
 Veritabanı ve önbellek volume'larını koruyarak durdurmak için:
@@ -155,8 +156,10 @@ docker compose down
 
 | Değişken | Varsayılan | Açıklama |
 | --- | --- | --- |
+| `HOST_BIND_ADDR` | `127.0.0.1` | Host port bağlama adresi (yerel güvenlik için varsayılan sadece localhost) |
 | `BACKEND_HOST_PORT` | `8000` | Backend HTTP portu |
 | `POSTGRES_HOST_PORT` | `5433` | Host üzerinden PostgreSQL portu |
+| `REDIS_HOST_PORT` | `6379` | Host üzerinden Redis portu |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173,...3000` | İzin verilen frontend adresleri |
 | `AUTO_SCAN_ENABLED` | `True` | Periyodik otomatik klasör taramasını açar/kapatır |
 | `AUTO_SCAN_INTERVAL_SECONDS` | `300` | Otomatik tarama aralığı (saniye) |
@@ -167,12 +170,17 @@ docker compose down
 | `CELERY_INGEST_CONCURRENCY` | `2` | Medya/thumbnail worker süreç sayısı |
 | `CELERY_FACES_CONCURRENCY` | `1` | Yüz analizi worker süreç sayısı |
 | `CELERY_OCR_CONCURRENCY` | `1` | OCR worker süreç sayısı |
-| `AI_CPU_THREADS` | `4` | ONNX Runtime CPU iş parçacığı sayısı |
+| `AI_CPU_THREADS` | `2` | ONNX Runtime CPU iş parçacığı sayısı |
 | `AI_ENABLE_FACES` | `True` | Yüz tespiti ve kümeleme |
 | `AI_ENABLE_OCR` | `True` | Görsel içi metin (OCR) analizi |
-| `AI_ENABLE_SEMANTIC` | `False` | CLIP anlamsal arama embedding üretimi |
-| `FACE_MODEL_NAME` | `buffalo_sc` | InsightFace modeli (`buffalo_sc` hızlı, `buffalo_l` yüksek doğruluk) |
-| `FACE_DET_SIZE` | `480` | Yüz tespit giriş çözünürlüğü |
+| `AI_ENABLE_SEMANTIC` | `True` | SigLIP2 (768-d) anlamsal arama embedding üretimi |
+| `AI_ENABLE_CAPTION` | `False` | İçe aktarma sırasında otomatik VLM açıklama üretimi |
+| `VLM_ON_DEMAND_ENABLED` | `True` | Arama sırasında isteğe bağlı SmolVLM Deep Search |
+| `AI_EMBEDDER_ADAPTER` | `...SigLIP2ONNXAdapter` | 768-d çok dilli görsel/metin embedding adaptörü |
+| `SEMANTIC_MIN_SIMILARITY` | `0.09` | Varsayılan minimum kosinüs benzerlik eşiği |
+| `FACE_MODEL_NAME` | `buffalo_l` | InsightFace modeli (`buffalo_l` yüksek doğruluk, `buffalo_sc` hızlı) |
+| `FACE_MIN_CONFIDENCE` | `0.45` | Minimum yüz tespit güven eşiği |
+| `FACE_DET_SIZE` | `640` | Yüz tespit giriş çözünürlüğü |
 | `FACE_CLUSTER_DISTANCE_THRESHOLD` | `0.58` | Varsayılan yüz kümeleme kosinüs mesafe eşiği |
 
 ### Frontend (`ai-gallery-frontend/.env.example`)
@@ -193,7 +201,7 @@ Tüm listeleme uçları **Cursor-Based Pagination** kullanır.
 - `GET /api/health/` — Veritabanı, `pgvector` ve Redis sağlık durumu
 - `GET /api/gallery/library/status/` — Keşfedilen bilgisayar klasörleri ve canlı tarama durumu
 - `POST /api/gallery/library/scan/` — Asenkron kütüphane taramasını kuyruğa alır (`202 Accepted`)
-- `GET /api/gallery/ai-status/` — Medya ve AI işleme kuyruk sayaçları
+- `GET /api/gallery/ai-status/` — Medya ve AI işleme kuyruk sayaçları (`total`, `media_pending`, `media_failed`, `pending`, `processing`, `completed`, `failed`, `semantic_missing`, `semantic_enabled`)
 - `GET /api/gallery/filter-options/` — Kütüphanedeki yıllar, klasörler ve kamera listesi
 
 ### Fotoğraflar & Medya
@@ -231,6 +239,17 @@ docker exec ai_gallery_backend python manage.py scan_library --enqueue
 
 # Senkron olarak dogrudan calistirir ve JSON ozet basar
 docker exec ai_gallery_backend python manage.py scan_library
+
+# Eksik semantic_embedding vektorlerini yeniden uretir (backfill)
+docker exec ai_gallery_backend python manage.py backfill_semantic --enqueue
+```
+
+### Temiz Sıfırlama (Veritabanı ve Redis)
+`ai-gallery-backend/docker-compose.yml` içindeki Docker volume adları sabittir (`ai-gallery-backend_postgres_data`, `ai-gallery-backend_redis_data`). Proje klasörü silinip yeniden indirilse bile eski veritabanı korunur. Tamamen temiz bir kurulum için:
+```bash
+./start.sh --reset
+# veya doğrudan:
+docker compose down -v
 ```
 
 ### Backend Testleri
@@ -246,7 +265,8 @@ docker exec ai_gallery_frontend npm run build
 ---
 
 ## Performans ve Kaynak Yönetimi Notları
-- İş yükleri üç izole Celery kuyruğuna bölünmüştür: `ingest_fast`, `ai_faces` ve `ai_ocr`.
-- `CELERY_WORKER_PREFETCH_MULTIPLIER=1` ve varsayılan düşük worker sayıları (`ingest=2`, `faces=1`, `ocr=1`, `AI_CPU_THREADS=4`) sayesinde 16 GB RAM'li makinelerde bile sistem Swap'a düşmeden (~1.2 GB toplam container belleğiyle) akıcı çalışır.
-- Daha yüksek yüz tanıma doğruluğu istenirse `.env` içinde `FACE_MODEL_NAME=buffalo_l` yapılabilir (varsayılan `buffalo_sc` CPU'da ~10x daha hızlıdır).
+- İş yükleri beş izole Celery kuyruğuna bölünmüştür: `ingest_fast`, `ai_faces`, `ai_ocr`, `ai_inference` ve `vlm_on_demand`.
+- `CELERY_WORKER_PREFETCH_MULTIPLIER=1`, `CELERY_TASK_ACKS_LATE=True` ve varsayılan düşük worker sayıları (`ingest=2`, `faces=1`, `ocr=1`, `vlm=1`, `AI_CPU_THREADS=2`) sayesinde sistem aşırı CPU/RAM tüketmeden akıcı çalışır.
+- Daha hızlı CPU yüz tespiti istenirse `.env` içinde `FACE_MODEL_NAME=buffalo_sc` ve `FACE_DET_SIZE=480` yapılabilir (varsayılan `buffalo_l@640` daha yüksek doğruluk sunar).
+- Güvenlik: Docker Compose varsayılan olarak `backend`, `postgres` ve `redis` portlarını yalnızca `127.0.0.1` arayüzüne bağlar (`HOST_BIND_ADDR` ile değiştirilebilir).
 - Belirli bir klasörün taramadan tamamen hariç tutulması için o klasörün içine boş bir `.ai-gallery-ignore` dosyası koymanız yeterlidir.

@@ -3,6 +3,8 @@ import uuid
 from django.conf import settings
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models
+from django.db.models import F
+from django.db.models.functions import Coalesce
 from pgvector.django import HnswIndex, VectorField
 
 
@@ -46,10 +48,11 @@ class Photo(models.Model):
     thumb_300_path = models.CharField(max_length=1024, blank=True, default="")
     thumb_1080_path = models.CharField(max_length=1024, blank=True, default="")
     blurhash = models.CharField(max_length=128, blank=True, default="")
-    sha256 = models.CharField(max_length=64, unique=True, db_index=True)
+    sha256 = models.CharField(max_length=64, unique=True)
     file_size = models.BigIntegerField(default=0)
     width = models.PositiveIntegerField(null=True, blank=True)
     height = models.PositiveIntegerField(null=True, blank=True)
+    dhash_hex = models.CharField(max_length=16, blank=True, default="")
     taken_at = models.DateTimeField(null=True, blank=True, db_index=True)
     exif_data = models.JSONField(default=dict, blank=True)
     is_favorite = models.BooleanField(default=False, db_index=True)
@@ -64,6 +67,9 @@ class Photo(models.Model):
         db_index=True,
     )
     media_error = models.TextField(blank=True, default="")
+    media_retry_count = models.PositiveSmallIntegerField(default=0)
+    media_last_retry_at = models.DateTimeField(null=True, blank=True)
+    semantic_retry_count = models.PositiveSmallIntegerField(default=0)
     face_status = models.CharField(
         max_length=20,
         choices=AIStatus.choices,
@@ -89,6 +95,16 @@ class Photo(models.Model):
         ordering = ["-taken_at", "-created_at"]
         indexes = [
             models.Index(fields=["-taken_at", "-created_at"]),
+            models.Index(
+                Coalesce("taken_at", "created_at").desc(),
+                F("id").desc(),
+                name="photo_effective_date_id_idx",
+            ),
+            GinIndex(
+                fields=["original_filename"],
+                name="photo_filename_trgm_gin_idx",
+                opclasses=["gin_trgm_ops"],
+            ),
             GinIndex(
                 fields=["ocr_text"],
                 name="photo_ocr_trgm_gin_idx",

@@ -4,6 +4,8 @@ import redis
 from celery import shared_task
 from django.conf import settings
 from django.db import OperationalError
+from django.db.models import F
+from django.utils import timezone
 
 from apps.ai_pipeline.tasks import run_faces_for_photo, run_ocr_for_photo
 from apps.gallery.models import Photo
@@ -58,6 +60,7 @@ def process_uploaded_photo(self, photo_id: str) -> dict:
     Photo.objects.filter(id=photo_id).update(
         media_status=Photo.MediaStatus.PROCESSING,
         media_error="",
+        media_last_retry_at=timezone.now(),
     )
     try:
         result = process_photo_media(photo_id)
@@ -78,6 +81,8 @@ def process_uploaded_photo(self, photo_id: str) -> dict:
         Photo.objects.filter(id=photo_id).update(
             media_status=Photo.MediaStatus.FAILED,
             media_error=str(exc),
+            media_retry_count=F("media_retry_count") + 1,
+            media_last_retry_at=timezone.now(),
             face_status=Photo.AIStatus.FAILED,
             ocr_status=Photo.AIStatus.FAILED,
             ai_status=Photo.AIStatus.FAILED,
@@ -89,6 +94,8 @@ def process_uploaded_photo(self, photo_id: str) -> dict:
         Photo.objects.filter(id=photo_id).update(
             media_status=Photo.MediaStatus.FAILED,
             media_error=str(exc),
+            media_retry_count=F("media_retry_count") + 1,
+            media_last_retry_at=timezone.now(),
             face_status=Photo.AIStatus.FAILED,
             ocr_status=Photo.AIStatus.FAILED,
             ai_status=Photo.AIStatus.FAILED,

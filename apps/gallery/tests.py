@@ -290,11 +290,12 @@ class GalleryManagementAndAlbumTests(TestCase):
             self.assertEqual(fav_resp.json()["updated_count"], 2)
             self.assertTrue(Photo.objects.get(id=p1.id).is_favorite)
 
-            del_resp = self.client.post(
-                "/api/gallery/photos/bulk-delete/",
-                data={"photo_ids": [str(p1.id), str(p2.id)]},
-                format="json",
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                del_resp = self.client.post(
+                    "/api/gallery/photos/bulk-delete/",
+                    data={"photo_ids": [str(p1.id), str(p2.id)]},
+                    format="json",
+                )
             self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
             self.assertEqual(del_resp.json()["deleted_count"], 2)
             self.assertEqual(Photo.objects.count(), 0)
@@ -783,6 +784,84 @@ class CrossPlatformLibraryScannerTests(TestCase):
         photo_a.refresh_from_db()
         self.assertEqual(photo_a.media_status, Photo.MediaStatus.PENDING)
         self.assertEqual(photo_a.media_error, "")
+
+    def test_scan_local_library_updates_in_place_modified_file_and_caps_retries(self):
+        pictures = self.host_home / "Pictures"
+        pictures.mkdir()
+
+        img_v1 = _create_test_image_bytes(size=(600, 400))
+        img_v2 = _create_test_image_bytes(size=(1000, 800))
+        file_path = pictures / "edited.jpg"
+        file_path.write_bytes(img_v1)
+
+        storage = StorageService(root=self.storage_root)
+        with patch("apps.gallery.tasks.process_uploaded_photo.delay"), patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                scan_local_library(host_home=self.host_home, extra_roots=[], storage=storage, min_file_bytes=100)
+
+        self.assertEqual(Photo.objects.count(), 1)
+        original_photo = Photo.objects.get()
+
+        # Modify file in-place (new size/mtime/sha256 at same path)
+        file_path.write_bytes(img_v2)
+        with patch("apps.gallery.tasks.process_uploaded_photo.delay") as mock_delay, patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                res = scan_local_library(host_home=self.host_home, extra_roots=[], storage=storage, min_file_bytes=100)
+
+        self.assertEqual(Photo.objects.count(), 1)
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["added"], 0)
+        original_photo.refresh_from_db()
+        self.assertEqual(original_photo.sha256, hashlib.sha256(img_v2).hexdigest())
+        mock_delay.assert_called_once_with(str(original_photo.id))
+
+        # Permanently failed file reaching retry cap must NOT re-queue infinitely
+        original_photo.media_status = Photo.MediaStatus.FAILED
+        original_photo.media_retry_count = 3
+        original_photo.save(update_fields=["media_status", "media_retry_count"])
+        with patch("apps.gallery.tasks.process_uploaded_photo.delay") as mock_retry_delay, patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            res_capped = scan_local_library(host_home=self.host_home, extra_roots=[], storage=storage, min_file_bytes=100)
+        self.assertEqual(res_capped["retried"], 0)
+        mock_retry_delay.assert_not_called()
+
+    def test_exif_sanitizer_strips_nul_inf_and_parses_tz_offsets(self):
+        from datetime import timezone as dt_timezone
+        from apps.gallery.services.exif import _parse_taken_at, _sanitize_value
+
+        sanitized = _sanitize_value(
+            {"Make": "Canon\x00Inc", "bad_inf": float("inf"), "raw": b"a\x00b\x00"}
+        )
+        self.assertEqual(sanitized["Make"], "CanonInc")
+        self.assertIsNone(sanitized["bad_inf"])
+        self.assertEqual(sanitized["raw"], "ab")
+
+        dt_neg = _parse_taken_at({"DateTimeOriginal": "2024:05:10 14:30:00-05:00"})
+        self.assertIsNotNone(dt_neg)
+        self.assertEqual(dt_neg.astimezone(dt_timezone.utc).hour, 19)
+
+        dt_pos = _parse_taken_at({"DateTimeOriginal": "2024:05:10 14:30:00+03:00"})
+        self.assertIsNotNone(dt_pos)
+        self.assertEqual(dt_pos.astimezone(dt_timezone.utc).hour, 11)
+
+        dt_split = _parse_taken_at(
+            {"DateTimeOriginal": "2024:05:10 14:30:00", "OffsetTimeOriginal": "+02:00"}
+        )
+        self.assertIsNotNone(dt_split)
+        self.assertEqual(dt_split.astimezone(dt_timezone.utc).hour, 12)
+
+    def test_storage_rejects_relative_path_traversal(self):
+        storage = StorageService(root=self.storage_root)
+        with self.assertRaises(ValueError):
+            storage.resolve_path("../../etc/passwd")
 
     def test_library_scan_endpoints_and_management_command(self):
         (self.host_home / "Pictures").mkdir()

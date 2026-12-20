@@ -64,8 +64,14 @@ from apps.gallery.services.library_scanner import (
     discover_photo_roots,
     get_scan_state,
 )
-from apps.gallery.services.storage import StorageService, UnsupportedMediaError
+from apps.gallery.services.storage import (
+    StorageService,
+    UnsupportedMediaError,
+    sanitize_filename,
+    sanitize_relative_path,
+)
 from apps.gallery.tasks import process_uploaded_photo, scan_local_library_task
+from config.redis_client import get_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +104,7 @@ def _check_database() -> dict[str, str]:
 def _check_redis() -> str:
     """Verify Redis broker connectivity."""
     try:
-        client = redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=2)
+        client = get_redis_client()
         if client.ping():
             return "ok"
         return "error"
@@ -193,12 +199,13 @@ class PhotoUploadView(APIView):
         errors = []
 
         for index, uploaded_file in enumerate(uploaded_files):
-            rel_source = (
+            raw_rel_source = (
                 relative_paths[index]
                 if index < len(relative_paths)
                 else uploaded_file.name
             )
-            original_name = Path(uploaded_file.name).name
+            original_name = sanitize_filename(uploaded_file.name)
+            rel_source = sanitize_relative_path(raw_rel_source) or original_name
 
             try:
                 sha256, file_size, tmp_path, ext = storage.stage_upload_and_hash(
@@ -238,11 +245,10 @@ class PhotoUploadView(APIView):
                 )
                 continue
 
+            committed_path = None
             try:
+                permanent_rel_path = storage.get_original_relative_path(sha256, ext)
                 with transaction.atomic():
-                    permanent_rel_path = storage.commit_staged_original(
-                        tmp_path, sha256, ext
-                    )
                     photo = Photo.objects.create(
                         original_filename=original_name,
                         relative_source_path=rel_source,
@@ -251,6 +257,9 @@ class PhotoUploadView(APIView):
                         file_size=file_size,
                         media_status=Photo.MediaStatus.PENDING,
                         ai_status=Photo.AIStatus.PENDING,
+                    )
+                    committed_path = storage.commit_staged_original(
+                        tmp_path, sha256, ext
                     )
                     photo_id = str(photo.id)
                     transaction.on_commit(
@@ -280,6 +289,8 @@ class PhotoUploadView(APIView):
                 )
             except Exception as exc:
                 storage.discard_staged_file(tmp_path)
+                if committed_path and storage.is_managed_path(committed_path):
+                    storage.resolve_path(committed_path).unlink(missing_ok=True)
                 logger.exception("Failed persisting photo %s", original_name)
                 errors.append(
                     {
@@ -597,10 +608,28 @@ class PhotoDetailView(APIView):
         return Response(PhotoSerializer(photo).data, status=status.HTTP_200_OK)
 
     def delete(self, request, photo_id):
-        photo = get_object_or_404(Photo, id=photo_id)
+        photo = get_object_or_404(
+            Photo.objects.only("id", "source_type", "file_path", "thumb_300_path", "thumb_1080_path"),
+            id=photo_id,
+        )
         storage = StorageService()
-        storage.delete_photo_files(photo)
-        photo.delete()
+        snapshot = (photo.source_type, photo.file_path, photo.thumb_300_path, photo.thumb_1080_path)
+        with transaction.atomic():
+            photo.delete()
+            transaction.on_commit(
+                lambda s=snapshot: storage.delete_photo_files(
+                    type(
+                        "_DeletedPhoto",
+                        (),
+                        {
+                            "source_type": s[0],
+                            "file_path": s[1],
+                            "thumb_300_path": s[2],
+                            "thumb_1080_path": s[3],
+                        },
+                    )()
+                )
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -629,15 +658,39 @@ class PhotoBulkDeleteView(APIView):
         photo_ids = serializer.validated_data["photo_ids"]
 
         storage = StorageService()
-        photos = list(Photo.objects.filter(id__in=photo_ids))
-        for photo in photos:
-            storage.delete_photo_files(photo)
+        photos = list(
+            Photo.objects.filter(id__in=photo_ids).only(
+                "id", "source_type", "file_path", "thumb_300_path", "thumb_1080_path"
+            )
+        )
+        snapshots = [
+            (p.source_type, p.file_path, p.thumb_300_path, p.thumb_1080_path)
+            for p in photos
+        ]
+        target_ids = [p.id for p in photos]
 
-        deleted_count, _ = Photo.objects.filter(
-            id__in=[p.id for p in photos]
-        ).delete()
+        with transaction.atomic():
+            _, deleted_by_model = Photo.objects.filter(id__in=target_ids).delete()
+            transaction.on_commit(
+                lambda snaps=snapshots: [
+                    storage.delete_photo_files(
+                        type(
+                            "_DeletedPhoto",
+                            (),
+                            {
+                                "source_type": s[0],
+                                "file_path": s[1],
+                                "thumb_300_path": s[2],
+                                "thumb_1080_path": s[3],
+                            },
+                        )()
+                    )
+                    for s in snaps
+                ]
+            )
+
         return Response(
-            {"deleted_count": deleted_count},
+            {"deleted_count": deleted_by_model.get("gallery.Photo", 0)},
             status=status.HTTP_200_OK,
         )
 
@@ -658,15 +711,21 @@ class PhotoThumbnailView(APIView):
             else photo.thumb_1080_path
         )
         if rel_thumb:
-            thumb_path = storage.resolve_path(rel_thumb)
-            if thumb_path.exists():
+            try:
+                thumb_path = storage.resolve_path(rel_thumb)
+            except ValueError:
+                thumb_path = None
+            if thumb_path is not None and thumb_path.is_file():
                 response = FileResponse(open(thumb_path, "rb"), content_type="image/webp")
                 response["Cache-Control"] = "public, max-age=31536000, immutable"
                 return response
 
         # Fallback to original if Celery thumbnail generation has not completed yet
-        orig_path = storage.resolve_path(photo.file_path)
-        if not orig_path.exists():
+        try:
+            orig_path = storage.resolve_path(photo.file_path)
+        except ValueError:
+            raise Http404("Media file not found.")
+        if not orig_path.is_file():
             raise Http404("Media file not found.")
 
         content_type, _ = mimetypes.guess_type(orig_path.name)
@@ -684,8 +743,11 @@ class PhotoOriginalView(APIView):
     def get(self, request, photo_id):
         photo = get_object_or_404(Photo, id=photo_id)
         storage = StorageService()
-        orig_path = storage.resolve_path(photo.file_path)
-        if not orig_path.exists():
+        try:
+            orig_path = storage.resolve_path(photo.file_path)
+        except ValueError:
+            raise Http404("Original file not found.")
+        if not orig_path.is_file():
             raise Http404("Original file not found.")
 
         as_attachment = request.query_params.get("download") in ("1", "true", "yes")

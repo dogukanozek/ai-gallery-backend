@@ -4,16 +4,17 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-import redis
 from django.conf import settings
 from django.db import IntegrityError, transaction
+from django.db.models import F
 
 from apps.gallery.models import Photo
 from apps.gallery.services.storage import SUPPORTED_IMAGE_EXTENSIONS, StorageService
+from config.redis_client import get_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -202,9 +203,20 @@ def _parse_xdg_user_dirs(host_home: Path) -> list[DiscoveredRoot]:
         else:
             candidate = Path(normalized_raw)
 
-        if candidate.is_dir():
+        try:
+            resolved_home = host_home.resolve(strict=False)
+            resolved_candidate = candidate.resolve(strict=False)
+            if not resolved_candidate.is_relative_to(resolved_home):
+                continue
+        except OSError:
+            continue
+
+        if resolved_candidate.is_dir():
             discovered.append(
-                DiscoveredRoot(label=label_map.get(key, candidate.name), path=candidate)
+                DiscoveredRoot(
+                    label=label_map.get(key, resolved_candidate.name),
+                    path=resolved_candidate,
+                )
             )
 
     return discovered
@@ -386,6 +398,10 @@ def iter_candidate_images(
         except OSError:
             continue
 
+        # Respect .ai-gallery-ignore at both top-level root (depth == 0) and nested dirs
+        if any(entry.name == ".ai-gallery-ignore" for entry in entry_list):
+            continue
+
         # Skip any subdirectory below root that is a software/code/dataset project
         if depth > 0 and any(
             entry.name.lower() in PROJECT_MARKER_NAMES for entry in entry_list
@@ -440,11 +456,9 @@ def _build_relative_source_path(
         return file_path.name
 
 
-def _get_redis_client() -> redis.Redis | None:
+def _get_redis_client():
     try:
-        client = redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=1)
-        client.ping()
-        return client
+        return get_redis_client()
     except Exception:
         return None
 
@@ -475,7 +489,7 @@ def get_scan_state(
             raw = client.get(SCAN_STATE_REDIS_KEY)
             if raw:
                 parsed = json.loads(raw)
-                parsed.setdefault("discovered_roots", discovered_payload)
+                parsed["discovered_roots"] = discovered_payload
                 return parsed
         except Exception:
             pass
@@ -563,6 +577,9 @@ def scan_local_library(
             "source_mtime_ns",
             "sha256",
             "media_status",
+            "media_retry_count",
+            "media_last_retry_at",
+            "semantic_retry_count",
             "ai_status",
             "thumb_300_path",
             "thumb_1080_path",
@@ -571,6 +588,16 @@ def scan_local_library(
     known_by_path: dict[str, dict[str, Any]] = {
         row["file_path"]: row for row in existing_local_rows
     }
+    max_media_retries = int(getattr(settings, "MEDIA_AUTO_MAX_RETRIES", 3))
+    max_semantic_retries = int(getattr(settings, "SEMANTIC_AUTO_MAX_RETRIES", 3))
+    retry_cooldown = timedelta(
+        seconds=int(getattr(settings, "MEDIA_RETRY_COOLDOWN_SECONDS", 900))
+    )
+    stale_processing_cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=int(getattr(settings, "MEDIA_STALE_PROCESSING_SECONDS", 1800))
+    )
+    now_utc = datetime.now(timezone.utc)
+
     semantic_enabled = bool(getattr(settings, "AI_ENABLE_SEMANTIC", True))
     semantic_missing_ids: set[Any] = (
         set(
@@ -579,6 +606,7 @@ def scan_local_library(
                 media_status=Photo.MediaStatus.COMPLETED,
                 ai_status=Photo.AIStatus.COMPLETED,
                 semantic_embedding__isnull=True,
+                semantic_retry_count__lt=max_semantic_retries,
             ).values_list("id", flat=True)
         )
         if semantic_enabled
@@ -617,11 +645,26 @@ def scan_local_library(
                     and known["source_mtime_ns"] == st.st_mtime_ns
                 ):
                     media_status = known["media_status"]
+                    retry_count = int(known.get("media_retry_count") or 0)
+                    last_retry_at = known.get("media_last_retry_at")
+                    cooldown_elapsed = (
+                        last_retry_at is None or (now_utc - last_retry_at) >= retry_cooldown
+                    )
                     missing_thumbs = (
                         media_status == Photo.MediaStatus.COMPLETED
                         and (not known["thumb_300_path"] or not known["thumb_1080_path"])
                     )
-                    if media_status == Photo.MediaStatus.FAILED or missing_thumbs:
+                    stale_processing = (
+                        media_status == Photo.MediaStatus.PROCESSING
+                        and last_retry_at is not None
+                        and last_retry_at < stale_processing_cutoff
+                    )
+                    can_retry_failed = (
+                        media_status == Photo.MediaStatus.FAILED
+                        and retry_count < max_media_retries
+                        and cooldown_elapsed
+                    )
+                    if can_retry_failed or missing_thumbs or stale_processing:
                         retry_media_ids.append(str(known["id"]))
                         state["retried"] += 1
                         state["updated"] += 1
@@ -640,16 +683,21 @@ def scan_local_library(
             Photo.objects.filter(id__in=retry_media_ids).update(
                 media_status=Photo.MediaStatus.PENDING,
                 media_error="",
+                media_last_retry_at=now_utc,
             )
             if enqueue_processing:
                 for pid in retry_media_ids:
                     process_uploaded_photo.delay(pid)
 
-        if backfill_semantic_ids and enqueue_processing:
-            from apps.ai_pipeline.tasks import backfill_semantic_for_photo
+        if backfill_semantic_ids:
+            Photo.objects.filter(id__in=backfill_semantic_ids).update(
+                semantic_retry_count=F("semantic_retry_count") + 1
+            )
+            if enqueue_processing:
+                from apps.ai_pipeline.tasks import backfill_semantic_for_photo
 
-            for pid in backfill_semantic_ids:
-                backfill_semantic_for_photo.delay(pid)
+                for pid in backfill_semantic_ids:
+                    backfill_semantic_for_photo.delay(pid)
 
         # Prioritize newest photos first so recent memories appear & process first
         pending_candidates.sort(key=lambda item: item[0], reverse=True)
@@ -704,6 +752,64 @@ def scan_local_library(
                     state["skipped"] += 1
                 continue
 
+            existing_at_path = known_by_path.get(path_str)
+            if existing_at_path is not None:
+                # File was modified in-place at the same path (new sha256/size/mtime).
+                # Update the existing Photo record instead of inserting a duplicate row.
+                try:
+                    old_photo = Photo.objects.filter(id=existing_at_path["id"]).first()
+                    if old_photo is not None:
+                        old_thumbs = (
+                            old_photo.source_type,
+                            old_photo.file_path,
+                            old_photo.thumb_300_path,
+                            old_photo.thumb_1080_path,
+                        )
+                        with transaction.atomic():
+                            old_photo.sha256 = sha256
+                            old_photo.file_size = st.st_size
+                            old_photo.source_mtime_ns = st.st_mtime_ns
+                            old_photo.original_filename = file_path.name
+                            old_photo.relative_source_path = rel_source
+                            old_photo.thumb_300_path = ""
+                            old_photo.thumb_1080_path = ""
+                            old_photo.blurhash = ""
+                            old_photo.dhash_hex = ""
+                            old_photo.semantic_embedding = None
+                            old_photo.media_status = Photo.MediaStatus.PENDING
+                            old_photo.media_error = ""
+                            old_photo.media_retry_count = 0
+                            old_photo.semantic_retry_count = 0
+                            old_photo.face_status = Photo.AIStatus.PENDING
+                            old_photo.ocr_status = Photo.AIStatus.PENDING
+                            old_photo.ai_status = Photo.AIStatus.PENDING
+                            old_photo.ai_error = ""
+                            old_photo.save()
+                            photo_id = str(old_photo.id)
+                            if enqueue_processing:
+                                transaction.on_commit(
+                                    lambda pid=photo_id: process_uploaded_photo.delay(pid)
+                                )
+                            transaction.on_commit(
+                                lambda t=old_thumbs: storage.delete_photo_files(
+                                    type(
+                                        "_StaleThumbs",
+                                        (),
+                                        {
+                                            "source_type": t[0],
+                                            "file_path": t[1],
+                                            "thumb_300_path": t[2],
+                                            "thumb_1080_path": t[3],
+                                        },
+                                    )()
+                                )
+                            )
+                        state["updated"] += 1
+                        continue
+                except IntegrityError:
+                    state["skipped"] += 1
+                    continue
+
             try:
                 with transaction.atomic():
                     photo = Photo.objects.create(
@@ -748,11 +854,35 @@ def scan_local_library(
                     stale_ids.append(photo_id)
 
             if stale_ids:
-                stale_photos = list(Photo.objects.filter(id__in=stale_ids))
-                for stale in stale_photos:
-                    storage.delete_photo_files(stale)
-                removed_count, _ = Photo.objects.filter(id__in=stale_ids).delete()
-                state["removed"] = removed_count
+                stale_photos = list(
+                    Photo.objects.filter(id__in=stale_ids).only(
+                        "id", "source_type", "file_path", "thumb_300_path", "thumb_1080_path"
+                    )
+                )
+                file_snapshots = [
+                    (p.source_type, p.file_path, p.thumb_300_path, p.thumb_1080_path)
+                    for p in stale_photos
+                ]
+                with transaction.atomic():
+                    _, deleted_by_model = Photo.objects.filter(id__in=stale_ids).delete()
+                    transaction.on_commit(
+                        lambda snaps=file_snapshots: [
+                            storage.delete_photo_files(
+                                type(
+                                    "_StalePhoto",
+                                    (),
+                                    {
+                                        "source_type": s[0],
+                                        "file_path": s[1],
+                                        "thumb_300_path": s[2],
+                                        "thumb_1080_path": s[3],
+                                    },
+                                )()
+                            )
+                            for s in snaps
+                        ]
+                    )
+                state["removed"] = deleted_by_model.get("gallery.Photo", 0)
 
         state["status"] = "completed"
         state["finished_at"] = datetime.now(timezone.utc).isoformat()

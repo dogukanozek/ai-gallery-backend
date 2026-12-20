@@ -38,6 +38,16 @@ def _compute_blurhash_from_file(thumb_path: Path) -> str:
     return blurhash.encode(pil_tiny, x_components=4, y_components=3)
 
 
+_LIBVIPS_SUPPORTS_KEEP = (pyvips.version(0), pyvips.version(1)) >= (8, 15)
+
+
+def _webpsave_kwargs(quality: int) -> dict[str, Any]:
+    """Use `keep` on libvips >= 8.15 and fall back to `strip` on older versions (e.g. Debian Bookworm 8.14)."""
+    if _LIBVIPS_SUPPORTS_KEEP:
+        return {"Q": quality, "keep": pyvips.ForeignKeep.NONE}
+    return {"Q": quality, "strip": True}
+
+
 def _save_webp_vips_from_file(
     source_path: Path,
     dest_path: Path,
@@ -52,7 +62,7 @@ def _save_webp_vips_from_file(
         height=max_dimension,
         size=pyvips.Size.DOWN,
     )
-    thumb.webpsave(str(dest_path), Q=quality, keep=pyvips.ForeignKeep.NONE)
+    thumb.webpsave(str(dest_path), **_webpsave_kwargs(quality))
     return thumb
 
 
@@ -70,7 +80,7 @@ def _save_webp_vips_from_buffer(
         height=max_dimension,
         size=pyvips.Size.DOWN,
     )
-    thumb.webpsave(str(dest_path), Q=quality, keep=pyvips.ForeignKeep.NONE)
+    thumb.webpsave(str(dest_path), **_webpsave_kwargs(quality))
     return thumb
 
 

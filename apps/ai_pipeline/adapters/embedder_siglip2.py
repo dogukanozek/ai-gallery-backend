@@ -1,4 +1,6 @@
 from pathlib import Path
+import threading
+import unicodedata
 from typing import Any
 
 import numpy as np
@@ -11,12 +13,25 @@ from apps.ai_pipeline.interfaces import (
 )
 
 
-def _l2_normalize(vector: Any) -> list[float]:
-    arr = np.asarray(vector, dtype=np.float32)
+def normalize_turkish_lower(text: str) -> str:
+    """Lowercase safely across Turkish 'İ'/'I' and NFC/NFD combining dots."""
+    return unicodedata.normalize("NFKC", text or "").replace("İ", "i").replace("I", "ı").casefold().replace("\u0307", "")
+
+
+def l2_normalize(vector: Any, expected_dim: int | None = None) -> list[float]:
+    """L2-normalize a vector, rejecting zero-norm, non-finite, or wrong-dimension vectors."""
+    arr = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if expected_dim is not None and arr.size != expected_dim:
+        raise ValueError(f"Expected embedding dimension {expected_dim}, got {arr.size}.")
+    if not np.all(np.isfinite(arr)):
+        return []
     norm = float(np.linalg.norm(arr))
-    if norm > 0:
-        arr = arr / norm
-    return arr.tolist()
+    if not np.isfinite(norm) or norm <= 0.0:
+        return []
+    return (arr / norm).tolist()
+
+
+_l2_normalize = l2_normalize
 
 
 class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
@@ -29,6 +44,7 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
     MAX_TEXT_LENGTH = 64
     PAD_TOKEN_ID = 0
     EOS_TOKEN_ID = 1
+    embedding_dim = 768
 
     def __init__(
         self,
@@ -38,6 +54,7 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
         tokenizer_filename: str = "tokenizer.json",
         cache_dir: str | Path | None = None,
     ):
+        self._lock = threading.Lock()
         self._vision_session: Any = None
         self._text_session: Any = None
         self._tokenizer: Any = None
@@ -97,22 +114,28 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
 
     def _get_vision(self):
         if self._vision_session is None:
-            model_path = self._resolve_file(self.vision_filename)
-            self._vision_session = self._create_session(model_path)
+            with self._lock:
+                if self._vision_session is None:
+                    model_path = self._resolve_file(self.vision_filename)
+                    self._vision_session = self._create_session(model_path)
         return self._vision_session
 
     def _get_text(self):
         if self._text_session is None:
-            model_path = self._resolve_file(self.text_filename)
-            self._text_session = self._create_session(model_path)
+            with self._lock:
+                if self._text_session is None:
+                    model_path = self._resolve_file(self.text_filename)
+                    self._text_session = self._create_session(model_path)
         return self._text_session
 
     def _get_tokenizer(self):
         if self._tokenizer is None:
-            from tokenizers import Tokenizer
+            with self._lock:
+                if self._tokenizer is None:
+                    from tokenizers import Tokenizer
 
-            tok_path = self._resolve_file(self.tokenizer_filename)
-            self._tokenizer = Tokenizer.from_file(tok_path)
+                    tok_path = self._resolve_file(self.tokenizer_filename)
+                    self._tokenizer = Tokenizer.from_file(tok_path)
         return self._tokenizer
 
     def _preprocess_image(self, image_path: Path) -> np.ndarray:
@@ -131,9 +154,8 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
 
     def _tokenize_text(self, query: str) -> np.ndarray:
         tokenizer = self._get_tokenizer()
-        # SigLIP 2 GemmaTokenizer uses do_lower_case=True, add_bos=False, add_eos=True,
-        # and tokenizer.json already pads to max_length=64 with pad_token_id=0.
-        encoding = tokenizer.encode(query.lower(), add_special_tokens=True)
+        normalized = unicodedata.normalize("NFKC", query).replace("İ", "i").lower().replace("\u0307", "")
+        encoding = tokenizer.encode(normalized, add_special_tokens=True)
         ids = list(encoding.ids[: self.MAX_TEXT_LENGTH])
         if self.EOS_TOKEN_ID not in ids:
             non_pad = [tid for tid in ids if tid != self.PAD_TOKEN_ID]
@@ -150,7 +172,9 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
         outputs = session.run(["pooler_output"], {"pixel_values": pixel_values})
         if not outputs or len(outputs[0]) == 0:
             return SemanticEmbeddingResult(vector=[])
-        return SemanticEmbeddingResult(vector=_l2_normalize(outputs[0][0]))
+        return SemanticEmbeddingResult(
+            vector=l2_normalize(outputs[0][0], expected_dim=self.embedding_dim)
+        )
 
     def embed_text(self, query: str) -> SemanticEmbeddingResult:
         cleaned = (query or "").strip()
@@ -161,4 +185,6 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
         outputs = session.run(["pooler_output"], {"input_ids": input_ids})
         if not outputs or len(outputs[0]) == 0:
             return SemanticEmbeddingResult(vector=[])
-        return SemanticEmbeddingResult(vector=_l2_normalize(outputs[0][0]))
+        return SemanticEmbeddingResult(
+            vector=l2_normalize(outputs[0][0], expected_dim=self.embedding_dim)
+        )

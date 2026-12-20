@@ -1,9 +1,11 @@
 import re
+import threading
 import unicodedata
 from pathlib import Path
 from typing import Any
 
 from django.conf import settings
+from PIL import Image, ImageOps
 
 from apps.ai_pipeline.interfaces import BaseOCRAnalyzer, OCRResult
 
@@ -130,6 +132,7 @@ class RapidOCRAnalyzer(BaseOCRAnalyzer):
     """OCR analyzer backed by rapidocr-onnxruntime."""
 
     def __init__(self, min_confidence: float | None = None):
+        self._lock = threading.Lock()
         self._engine: Any = None
         self.min_confidence = (
             min_confidence
@@ -139,20 +142,32 @@ class RapidOCRAnalyzer(BaseOCRAnalyzer):
 
     def _get_engine(self):
         if self._engine is None:
-            from rapidocr_onnxruntime import RapidOCR
+            with self._lock:
+                if self._engine is None:
+                    from rapidocr_onnxruntime import RapidOCR
 
-            self._engine = RapidOCR(
-                intra_op_num_threads=int(getattr(settings, "AI_CPU_THREADS", 2)),
-                inter_op_num_threads=1,
-                det_limit_side_len=int(getattr(settings, "OCR_DET_LIMIT_SIDE_LEN", 640)),
-                det_limit_type="max",
-                rec_batch_num=6,
-            )
+                    self._engine = RapidOCR(
+                        intra_op_num_threads=max(1, int(getattr(settings, "AI_CPU_THREADS", 2))),
+                        inter_op_num_threads=1,
+                        det_limit_side_len=int(getattr(settings, "OCR_DET_LIMIT_SIDE_LEN", 640)),
+                        det_limit_type="max",
+                        rec_batch_num=6,
+                    )
         return self._engine
 
     def extract_text(self, image_path: Path) -> OCRResult:
         engine = self._get_engine()
-        # Images are already EXIF-oriented by pyvips, so skip the angle classifier
-        result, _ = engine(str(image_path), use_det=True, use_cls=False, use_rec=True)
+        # Thumbnails under thumbs_* are already EXIF-oriented by pyvips.
+        # For raw originals fallback, apply EXIF orientation explicitly.
+        is_thumb = "thumbs_" in image_path.parts
+        if is_thumb:
+            result, _ = engine(str(image_path), use_det=True, use_cls=False, use_rec=True)
+        else:
+            import numpy as np
+
+            with Image.open(image_path) as img:
+                oriented = ImageOps.exif_transpose(img).convert("RGB")
+                arr = np.asarray(oriented)
+            result, _ = engine(arr, use_det=True, use_cls=False, use_rec=True)
         combined = format_ocr_results(result, min_confidence=self.min_confidence)
         return OCRResult(has_text=bool(combined), text=combined)

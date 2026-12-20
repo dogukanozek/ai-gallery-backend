@@ -1,5 +1,7 @@
 import io
+import json
 import logging
+import math
 import mimetypes
 import re
 import uuid
@@ -20,11 +22,12 @@ from django.db.models import (
     OuterRef,
     Q,
     Subquery,
+    TextField,
     Value,
     When,
 )
 from django.db.models.fields.json import KeyTextTransform
-from django.db.models.functions import Coalesce, ExtractYear
+from django.db.models.functions import Coalesce, ExtractYear, NullIf
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -347,63 +350,23 @@ def _parse_non_negative_int(raw_value: str | None) -> int | None:
         return None
 
 
-_CAPTION_TR_EN_MAP = {
-    "kız": ["girl", "woman", "female"],
-    "kiz": ["girl", "woman", "female"],
-    "kadın": ["woman", "girl", "female", "lady"],
-    "kadin": ["woman", "girl", "female", "lady"],
-    "erkek": ["man", "boy", "male"],
-    "adam": ["man", "male"],
-    "insan": ["person", "people", "man", "woman", "girl", "boy"],
-    "kişi": ["person", "people"],
-    "çocuk": ["child", "kid", "boy", "girl"],
-    "cocuk": ["child", "kid", "boy", "girl"],
-    "bebek": ["baby", "infant"],
-    "kedi": ["cat", "kitten"],
-    "köpek": ["dog", "puppy"],
-    "kopek": ["dog", "puppy"],
-    "araba": ["car", "vehicle", "sedan", "suv"],
-    "ağaç": ["tree", "trees", "forest"],
-    "agac": ["tree", "trees", "forest"],
-    "doğa": ["nature", "landscape", "forest", "tree", "mountain"],
-    "doga": ["nature", "landscape", "forest", "tree", "mountain"],
-    "manzara": ["landscape", "scenery", "view", "mountain", "nature"],
-    "deniz": ["sea", "ocean", "beach", "water"],
-    "sahil": ["beach", "coast", "shore"],
-    "dağ": ["mountain", "hill"],
-    "gökyüzü": ["sky", "clouds"],
-    "yemek": ["food", "meal", "dish", "plate"],
-    "kahve": ["coffee", "cup", "mug"],
-    "kitap": ["book", "books"],
-    "bilgisayar": ["computer", "laptop", "screen", "monitor"],
-    "ekran": ["screen", "monitor", "display", "screenshot"],
-    "telefon": ["phone", "smartphone"],
-    "gece": ["night", "dark"],
-    "sokak": ["street", "road"],
-    "ev": ["house", "home", "building", "room"],
-    "çiçek": ["flower", "flowers"],
-    "cicek": ["flower", "flowers"],
-}
+def _parse_min_similarity(raw_value: str | None, default: float) -> float:
+    if raw_value is None or raw_value == "":
+        return default
+    try:
+        val = float(raw_value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.0, min(1.0, val))
 
 
 def _build_caption_search_q(query: str) -> Q | None:
-    """Build a PostgreSQL word-boundary Q filter over ai_caption with TR->EN expansion."""
-    tokens = [t.strip(".,!?;:\"'()[]{}").lower() for t in (query or "").split()]
-    tokens = [t for t in tokens if len(t) >= 2]
-    if not tokens:
-        return None
+    """Delegate TR->EN expanded word-boundary caption search to ai_pipeline.search."""
+    from apps.ai_pipeline.search import build_caption_regex_q
 
-    combined = Q()
-    for token in tokens:
-        terms = [token]
-        if token in _CAPTION_TR_EN_MAP:
-            terms.extend(_CAPTION_TR_EN_MAP[token])
-        token_q = Q()
-        for term in terms:
-            pattern = rf"\y{re.escape(term)}\y"
-            token_q |= Q(ai_caption__iregex=pattern)
-        combined &= token_q
-    return combined
+    return build_caption_regex_q(query, field_prefix="ai_caption")
 
 
 class PhotoListView(generics.ListAPIView):
@@ -419,27 +382,30 @@ class PhotoListView(generics.ListAPIView):
     def get_queryset(self):
         self._has_semantic_vector = False
         qs = Photo.objects.annotate(
-            effective_date=Coalesce("taken_at", "created_at")
-        )
+            effective_date=Coalesce("taken_at", "created_at"),
+            has_semantic_ann=Case(
+                When(semantic_embedding__isnull=False, then=Value(1)),
+                default=Value(0),
+                output_field=IntegerField(),
+            ),
+        ).defer("semantic_embedding")
 
         semantic_query = (
             self.request.query_params.get("semantic_query")
             or self.request.query_params.get("q")
             or ""
-        ).strip()
+        ).strip()[:256]
         if semantic_query:
             embed_result = get_semantic_embedder().embed_text(semantic_query)
             if not embed_result.vector:
-                return Photo.objects.none()
+                return qs.none()
             default_min_sim = float(
-                getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.06)
+                getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.09)
             )
-            try:
-                min_similarity = float(
-                    self.request.query_params.get("min_similarity", default_min_sim)
-                )
-            except (TypeError, ValueError):
-                min_similarity = default_min_sim
+            min_similarity = _parse_min_similarity(
+                self.request.query_params.get("min_similarity"),
+                default=default_min_sim,
+            )
             max_distance = max(0.0, 1.0 - min_similarity)
             self._has_semantic_vector = True
             caption_q = _build_caption_search_q(semantic_query)
@@ -496,6 +462,10 @@ class PhotoListView(generics.ListAPIView):
 
         album_id = (self.request.query_params.get("album") or "").strip()
         if album_id:
+            try:
+                uuid.UUID(album_id)
+            except ValueError:
+                return qs.none()
             qs = qs.filter(albums__id=album_id)
 
         ai_status_param = (self.request.query_params.get("ai_status") or "").strip().upper()
@@ -512,7 +482,7 @@ class PhotoListView(generics.ListAPIView):
                 try:
                     person_ids.append(uuid.UUID(cleaned))
                 except ValueError:
-                    continue
+                    return qs.none()
             if person_ids:
                 qs = qs.filter(faces__cluster_id__in=person_ids).annotate(
                     matched_person_count=Count(
@@ -853,7 +823,7 @@ class PhotoReprocessView(APIView):
         statuses = serializer.validated_data.get("statuses")
         reprocess_all = serializer.validated_data.get("all", False)
 
-        qs = Photo.objects.all()
+        qs = Photo.objects.filter(media_status=Photo.MediaStatus.COMPLETED)
         if photo_ids:
             qs = qs.filter(id__in=photo_ids)
         elif not reprocess_all:
@@ -866,23 +836,44 @@ class PhotoReprocessView(APIView):
         target_ids = [str(pid) for pid in qs.values_list("id", flat=True)]
         if not target_ids:
             return Response(
-                {"queued_count": 0, "photo_ids": []},
+                {"queued_count": 0},
                 status=status.HTTP_202_ACCEPTED,
             )
 
-        with transaction.atomic():
+        enable_faces = (
+            getattr(settings, "AI_ENABLE_FACES", True)
+            or getattr(settings, "AI_ENABLE_SEMANTIC", True)
+            or getattr(settings, "AI_ENABLE_CAPTION", False)
+        )
+        enable_ocr = getattr(settings, "AI_ENABLE_OCR", True)
+
+        if not enable_faces and not enable_ocr:
             Photo.objects.filter(id__in=target_ids).update(
-                face_status=Photo.AIStatus.PENDING,
-                ocr_status=Photo.AIStatus.PENDING,
-                ai_status=Photo.AIStatus.PENDING,
+                face_status=Photo.AIStatus.COMPLETED,
+                ocr_status=Photo.AIStatus.COMPLETED,
+                ai_status=Photo.AIStatus.COMPLETED,
                 ai_error="",
             )
+            return Response(
+                {"queued_count": 0, "skipped_reason": "all_ai_stages_disabled"},
+                status=status.HTTP_200_OK,
+            )
+
+        with transaction.atomic():
+            update_fields = {
+                "ai_status": Photo.AIStatus.PENDING,
+                "ai_error": "",
+            }
+            if enable_faces:
+                update_fields["face_status"] = Photo.AIStatus.PENDING
+            if enable_ocr:
+                update_fields["ocr_status"] = Photo.AIStatus.PENDING
+            for idx in range(0, len(target_ids), 500):
+                Photo.objects.filter(id__in=target_ids[idx : idx + 500]).update(
+                    **update_fields
+                )
 
             def _enqueue(ids=target_ids):
-                enable_faces = getattr(settings, "AI_ENABLE_FACES", True) or getattr(
-                    settings, "AI_ENABLE_SEMANTIC", False
-                )
-                enable_ocr = getattr(settings, "AI_ENABLE_OCR", True)
                 for pid in ids:
                     if enable_faces:
                         run_faces_for_photo.delay(pid)
@@ -891,10 +882,10 @@ class PhotoReprocessView(APIView):
 
             transaction.on_commit(_enqueue)
 
-        return Response(
-            {"queued_count": len(target_ids), "photo_ids": target_ids},
-            status=status.HTTP_202_ACCEPTED,
-        )
+        payload = {"queued_count": len(target_ids)}
+        if len(target_ids) <= 100:
+            payload["photo_ids"] = target_ids
+        return Response(payload, status=status.HTTP_202_ACCEPTED)
 
 
 class PersonClusterListView(generics.ListAPIView):
@@ -910,6 +901,7 @@ class PersonClusterListView(generics.ListAPIView):
                 photo_count=Count("faces__photo", distinct=True),
             )
             .filter(face_count__gt=0)
+            .order_by("-photo_count", "-created_at", "-id")
         )
 
 
@@ -1107,7 +1099,7 @@ class PhotoSemanticSearchView(APIView):
     """Natural-language semantic photo search using pgvector HNSW cosine distance."""
 
     def get(self, request):
-        query = (request.query_params.get("q") or "").strip()
+        query = (request.query_params.get("q") or "").strip()[:256]
         if not query:
             return Response(
                 {"detail": "Query parameter 'q' is required."},
@@ -1119,13 +1111,11 @@ class PhotoSemanticSearchView(APIView):
         except (TypeError, ValueError):
             limit = 40
 
-        default_min_sim = float(getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.06))
-        try:
-            min_similarity = float(
-                request.query_params.get("min_similarity", default_min_sim)
-            )
-        except (TypeError, ValueError):
-            min_similarity = default_min_sim
+        default_min_sim = float(getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.09))
+        min_similarity = _parse_min_similarity(
+            request.query_params.get("min_similarity"),
+            default=default_min_sim,
+        )
 
         embed_result = get_semantic_embedder().embed_text(query)
         if not embed_result.vector:
@@ -1241,7 +1231,7 @@ class PhotoHybridSearchView(APIView):
         )
         from apps.ai_pipeline.tasks import run_vlm_on_demand
 
-        query = (request.query_params.get("q") or "").strip()
+        query = (request.query_params.get("q") or "").strip()[:256]
         if not query:
             return Response(
                 {"detail": "Query parameter 'q' is required."},
@@ -1259,12 +1249,11 @@ class PhotoHybridSearchView(APIView):
             "yes",
         )
         min_sim_raw = request.query_params.get("min_similarity")
-        min_similarity = None
-        if min_sim_raw is not None:
-            try:
-                min_similarity = float(min_sim_raw)
-            except (TypeError, ValueError):
-                min_similarity = None
+        min_similarity = (
+            _parse_min_similarity(min_sim_raw, default=float(getattr(settings, "SEMANTIC_MIN_SIMILARITY", 0.09)))
+            if min_sim_raw is not None
+            else None
+        )
 
         # Stage 1: Parse structured filters & classify intent
         parsed = parse_query_and_intent(query)
@@ -1343,7 +1332,7 @@ class PhotoHybridSearchView(APIView):
         if should_run_vlm:
             shortlist = candidate_ids[:max_vlm]
             vlm_session_id = create_vlm_search_session(
-                query=parsed.residual_query or query,
+                query=query,
                 intent=parsed.intent,
                 candidate_ids=candidate_ids,
                 shortlist_ids=shortlist,
@@ -1352,7 +1341,7 @@ class PhotoHybridSearchView(APIView):
             vlm_status = "pending"
             run_vlm_on_demand.delay(
                 vlm_session_id,
-                parsed.residual_query or query,
+                query,
                 shortlist,
                 candidate_ids,
                 parsed.intent,
@@ -1419,13 +1408,17 @@ class PhotoHybridSearchSessionView(APIView):
 
 def _compute_dhash_bits(image_path: Path) -> int | None:
     """Compute a 64-bit difference hash (dHash) for fast perceptual similarity."""
-    if not image_path.exists():
+    if not image_path.is_file():
         return None
-    with Image.open(image_path) as img:
-        gray = ImageOps.exif_transpose(img).convert("L").resize(
-            (9, 8), Image.Resampling.LANCZOS
-        )
-        pixels = list(gray.getdata())
+    try:
+        with Image.open(image_path) as img:
+            gray = ImageOps.exif_transpose(img).convert("L").resize(
+                (9, 8), Image.Resampling.LANCZOS
+            )
+            pixels = list(gray.getdata())
+    except Exception as exc:
+        logger.debug("Skipping unreadable image %s during dHash: %s", image_path, exc)
+        return None
     bits = 0
     for row in range(8):
         offset = row * 9
@@ -1439,7 +1432,7 @@ def _dhash_similarity(h1: int, h2: int) -> float:
 
 
 class SimilarFramesView(APIView):
-    """Group consecutive shots with high similarity (CLIP cosine or fast dHash fallback)."""
+    """Group consecutive shots with high similarity (stored dHash, semantic cosine, or safe dHash fallback)."""
 
     def get(self, request):
         import numpy as np
@@ -1449,34 +1442,76 @@ class SimilarFramesView(APIView):
         )
         try:
             threshold = float(request.query_params.get("threshold", default_threshold))
+            if not math.isfinite(threshold):
+                threshold = default_threshold
         except (TypeError, ValueError):
             threshold = default_threshold
         threshold = max(0.5, min(0.999, threshold))
 
-        all_photos = list(
+        # Fetch lightweight metadata first without transferring all 768-d vectors or EXIF blobs
+        max_scan = int(getattr(settings, "SIMILAR_FRAMES_MAX_SCAN", 5000))
+        rows = list(
             Photo.objects.annotate(effective_date=Coalesce("taken_at", "created_at"))
-            .order_by("effective_date", "id")
+            .only(
+                "id",
+                "dhash_hex",
+                "thumb_300_path",
+                "file_path",
+                "taken_at",
+                "created_at",
+            )
+            .order_by("effective_date", "id")[:max_scan]
         )
 
-        # Prefer CLIP embeddings when available; otherwise use fast 64-bit dHash on 300px thumbs
-        embedded_photos = [p for p in all_photos if p.semantic_embedding is not None]
-        if len(embedded_photos) >= 2:
-            photos = embedded_photos
-            vectors = []
-            for photo in photos:
-                vec = np.asarray(photo.semantic_embedding, dtype=np.float32)
-                norm = float(np.linalg.norm(vec))
-                vectors.append(vec / norm if norm > 0 else vec)
+        # Prefer precomputed 64-bit dHash when available for the majority of photos
+        dhash_ready = []
+        dhash_vals: list[int] = []
+        for p in rows:
+            if p.dhash_hex:
+                try:
+                    dhash_vals.append(int(p.dhash_hex, 16))
+                    dhash_ready.append(p)
+                except ValueError:
+                    pass
 
-            def similarity_fn(i: int, j: int) -> float:
-                return float(np.dot(vectors[i], vectors[j]))
-        else:
+        use_semantic = len(dhash_ready) < max(2, len(rows) // 2)
+        if use_semantic:
+            embedded_photos = list(
+                Photo.objects.filter(semantic_embedding__isnull=False)
+                .annotate(effective_date=Coalesce("taken_at", "created_at"))
+                .only("id", "semantic_embedding", "taken_at", "created_at")
+                .order_by("effective_date", "id")[:max_scan]
+            )
+            if len(embedded_photos) >= max(2, len(rows) // 2):
+                photos = embedded_photos
+                vectors = []
+                for photo in photos:
+                    vec = np.asarray(photo.semantic_embedding, dtype=np.float32)
+                    norm = float(np.linalg.norm(vec))
+                    vectors.append(vec / norm if (np.isfinite(norm) and norm > 0) else vec)
+
+                def similarity_fn(i: int, j: int) -> float:
+                    return float(np.dot(vectors[i], vectors[j]))
+            else:
+                use_semantic = False
+
+        if not use_semantic:
             storage = StorageService()
             photos = []
             hashes: list[int] = []
-            for photo in all_photos:
-                rel = photo.thumb_300_path or photo.file_path
-                h = _compute_dhash_bits(storage.resolve_path(rel))
+            for photo in rows:
+                h = None
+                if photo.dhash_hex:
+                    try:
+                        h = int(photo.dhash_hex, 16)
+                    except ValueError:
+                        h = None
+                if h is None:
+                    rel = photo.thumb_300_path or photo.file_path
+                    try:
+                        h = _compute_dhash_bits(storage.resolve_path(rel))
+                    except ValueError:
+                        h = None
                 if h is not None:
                     photos.append(photo)
                     hashes.append(h)
@@ -1508,14 +1543,24 @@ class SimilarFramesView(APIView):
         if len(current_group) >= 2:
             groups_raw.append((current_group, current_sims))
 
+        # Re-hydrate only matched group photo IDs for serialization
+        matched_ids = [p.id for gp, _ in groups_raw for p in gp]
+        hydrated = {
+            p.id: p
+            for p in Photo.objects.filter(id__in=matched_ids).defer("semantic_embedding")
+        }
+
         serialized_groups = []
         for g_idx, (group_photos, sims) in enumerate(groups_raw):
             avg_sim = sum(sims) / len(sims) if sims else threshold
+            hydrated_group = [hydrated[p.id] for p in group_photos if p.id in hydrated]
+            if len(hydrated_group) < 2:
+                continue
             serialized_groups.append(
                 {
                     "group_id": f"group-{g_idx + 1}",
                     "avg_similarity": round(avg_sim, 4),
-                    "photos": PhotoSerializer(group_photos, many=True).data,
+                    "photos": PhotoSerializer(hydrated_group, many=True).data,
                 }
             )
 
@@ -1622,9 +1667,20 @@ class LibraryScanTriggerView(APIView):
 
 
 class GalleryFilterOptionsView(APIView):
-    """Return available years, top folders, and camera models for gallery filter UI."""
+    """Return available years, top folders, and camera models for gallery filter UI (cached 60s)."""
+
+    CACHE_KEY = "gallery:filter_options:v1"
+    CACHE_TTL = 60
 
     def get(self, request):
+        try:
+            client = get_redis_client(decode_responses=True)
+            cached = client.get(self.CACHE_KEY)
+            if cached:
+                return Response(json.loads(cached), status=status.HTTP_200_OK)
+        except Exception:
+            client = None
+
         years = [
             {"year": row["year"], "count": row["count"]}
             for row in (
@@ -1662,8 +1718,9 @@ class GalleryFilterOptionsView(APIView):
             for row in (
                 Photo.objects.annotate(
                     camera_model=Coalesce(
-                        KeyTextTransform("Model", "exif_data"),
-                        KeyTextTransform("Make", "exif_data"),
+                        NullIf(KeyTextTransform("Model", "exif_data"), Value("", output_field=TextField()), output_field=TextField()),
+                        NullIf(KeyTextTransform("Make", "exif_data"), Value("", output_field=TextField()), output_field=TextField()),
+                        output_field=TextField(),
                     )
                 )
                 .filter(camera_model__isnull=False)
@@ -1674,11 +1731,15 @@ class GalleryFilterOptionsView(APIView):
             )
         ]
 
-        return Response(
-            {
-                "years": years,
-                "folders": folders,
-                "cameras": cameras,
-            },
-            status=status.HTTP_200_OK,
-        )
+        payload = {
+            "years": years,
+            "folders": folders,
+            "cameras": cameras,
+        }
+        if client is not None:
+            try:
+                client.setex(self.CACHE_KEY, self.CACHE_TTL, json.dumps(payload))
+            except Exception:
+                pass
+
+        return Response(payload, status=status.HTTP_200_OK)

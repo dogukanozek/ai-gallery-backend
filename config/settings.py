@@ -78,6 +78,7 @@ DATABASES = {
         "PASSWORD": os.getenv("POSTGRES_PASSWORD", "ai_gallery_dev_password"),
         "HOST": os.getenv("POSTGRES_HOST", "localhost"),
         "PORT": os.getenv("POSTGRES_PORT", "5432"),
+        "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE", "60")),
     }
 }
 
@@ -143,7 +144,6 @@ VLM_ON_DEMAND_ENABLED = os.getenv("VLM_ON_DEMAND_ENABLED", "True").lower() in (
     "yes",
 )
 VLM_MAX_CANDIDATES = int(os.getenv("VLM_MAX_CANDIDATES", "8"))
-VLM_CONFIDENCE_THRESHOLD = float(os.getenv("VLM_CONFIDENCE_THRESHOLD", "0.11"))
 SEARCH_SESSION_TTL_SECONDS = int(os.getenv("SEARCH_SESSION_TTL_SECONDS", "300"))
 RRF_K = int(os.getenv("RRF_K", "60"))
 OCR_DET_LIMIT_SIDE_LEN = int(os.getenv("OCR_DET_LIMIT_SIDE_LEN", "640"))
@@ -220,6 +220,11 @@ CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_TASK_SOFT_TIME_LIMIT = int(os.getenv("CELERY_TASK_SOFT_TIME_LIMIT", "300"))
+CELERY_TASK_TIME_LIMIT = int(os.getenv("CELERY_TASK_TIME_LIMIT", "360"))
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 CELERY_TASK_QUEUES = (
     Queue("ingest_fast"),
     Queue("ai_faces"),
@@ -238,7 +243,6 @@ CELERY_TASK_ROUTES = {
     "ai_pipeline.run_for_photo": {"queue": "ai_inference"},
     "ai_pipeline.backfill_semantic_for_photo": {"queue": "ai_inference"},
     "ai_pipeline.run_vlm_on_demand": {"queue": "vlm_on_demand"},
-    "ai_pipeline.persist_vlm_cache": {"queue": "vlm_on_demand"},
 }
 CELERY_BEAT_SCHEDULE = (
     {

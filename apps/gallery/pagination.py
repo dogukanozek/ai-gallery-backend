@@ -1,4 +1,4 @@
-from rest_framework.pagination import CursorPagination
+from rest_framework.pagination import CursorPagination, PageNumberPagination
 
 
 class PhotoCursorPagination(CursorPagination):
@@ -27,10 +27,9 @@ class AlbumCursorPagination(CursorPagination):
     ordering = ("-created_at", "-id")
 
 
-class PersonCursorPagination(CursorPagination):
-    """Cursor-based pagination for detected person clusters, most frequent first."""
+class PersonCursorPagination(PageNumberPagination):
+    """Paginated listing for detected person clusters (avoids CursorPagination offset_cutoff=1000)."""
 
     page_size = 60
     page_size_query_param = "page_size"
     max_page_size = 200
-    ordering = ("-photo_count", "-created_at", "-id")

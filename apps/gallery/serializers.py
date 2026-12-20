@@ -76,9 +76,14 @@ class PhotoSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_has_semantic(self, obj: Photo) -> bool:
+        annotated = getattr(obj, "has_semantic_ann", None)
+        if annotated is not None:
+            return bool(annotated)
         return obj.semantic_embedding is not None
 
     def get_semantic_preview(self, obj: Photo) -> str | None:
+        if "semantic_embedding" in obj.get_deferred_fields():
+            return None
         vec = obj.semantic_embedding
         if vec is None:
             return None
@@ -89,7 +94,7 @@ class PhotoSerializer(serializers.ModelSerializer):
         dist = getattr(obj, "semantic_distance", None)
         if dist is None:
             return None
-        return round(max(0.0, 1.0 - float(dist)), 4)
+        return round(min(1.0, max(0.0, 1.0 - float(dist))), 4)
 
     def get_display_date(self, obj: Photo) -> str:
         dt = obj.taken_at or obj.created_at

@@ -260,6 +260,9 @@ def run_vlm_on_demand(
 
     try:
         adapter = get_caption_analyzer()
+        from apps.ai_pipeline.adapters.null import NullCaptionAnalyzer
+
+        is_null_adapter = isinstance(adapter, NullCaptionAnalyzer)
         model_name = getattr(adapter, "model_name", adapter.__class__.__name__)
         model_version = getattr(adapter, "model_version", "v1")
         storage = StorageService()
@@ -277,6 +280,7 @@ def run_vlm_on_demand(
 
         vlm_details: dict[str, dict] = {}
         scored_shortlist: list[tuple[int, float, int, str]] = []
+        max_raw_answers = 30
 
         for orig_idx, pid in enumerate(target_ids):
             photo = photos_by_id.get(pid)
@@ -305,52 +309,74 @@ def run_vlm_on_demand(
                 if not image_path.exists():
                     continue
 
-                vqa = adapter.verify_query(image_path, query)
+                need_caption = not (
+                    is_fresh_version and cache_obj and cache_obj.caption
+                )
+                try:
+                    vqa = adapter.verify_query(
+                        image_path, query, include_caption=need_caption
+                    )
+                except TypeError:
+                    vqa = adapter.verify_query(image_path, query)
+
                 matches = vqa.matches
                 answer = vqa.answer
                 confidence = vqa.confidence
 
-                caption = (
-                    cache_obj.caption
-                    if (is_fresh_version and cache_obj and cache_obj.caption)
-                    else (photo.ai_caption or vqa.caption)
-                )
-                if not caption:
-                    caption = adapter.describe(image_path).caption
+                # Do NOT reuse stale photo.ai_caption when model_version upgraded
+                if is_fresh_version and cache_obj and cache_obj.caption:
+                    caption = cache_obj.caption
+                else:
+                    caption = vqa.caption or ""
+                    if not caption and not is_null_adapter:
+                        caption = adapter.describe(image_path).caption
 
-                # Lazy write-back to PhotoVLMCache (+ caption_embedding if missing)
-                cap_embedding = (
-                    cache_obj.caption_embedding
-                    if (cache_obj is not None and cache_obj.caption_embedding is not None)
-                    else None
-                )
-                if caption and cap_embedding is None and getattr(settings, "AI_ENABLE_SEMANTIC", False):
-                    try:
-                        emb_res = get_semantic_embedder().embed_text(caption)
-                        if emb_res.vector:
-                            cap_embedding = emb_res.vector
-                    except Exception:
-                        pass
+                if not is_null_adapter:
+                    # Only reuse cached caption_embedding if the cache row matches the current model version
+                    caption_unchanged = (
+                        is_fresh_version
+                        and cache_obj is not None
+                        and cache_obj.caption == caption
+                    )
+                    cap_embedding = (
+                        cache_obj.caption_embedding
+                        if (caption_unchanged and cache_obj.caption_embedding is not None)
+                        else None
+                    )
+                    if caption and cap_embedding is None and getattr(settings, "AI_ENABLE_SEMANTIC", True):
+                        try:
+                            emb_res = get_semantic_embedder().embed_text(caption)
+                            if emb_res.vector:
+                                cap_embedding = emb_res.vector
+                        except Exception as emb_exc:
+                            logger.warning(
+                                "Caption embedding failed for photo %s: %s", pid, emb_exc
+                            )
 
-                answers_map = dict(cache_obj.raw_answers or {}) if is_fresh_version and cache_obj else {}
-                answers_map[q_hash] = {
-                    "query": query,
-                    "matches": matches,
-                    "answer": answer,
-                    "confidence": confidence,
-                }
-                PhotoVLMCache.objects.update_or_create(
-                    photo_id=photo.id,
-                    defaults={
-                        "model_name": model_name,
-                        "model_version": model_version,
-                        "caption": caption,
-                        "caption_embedding": cap_embedding,
-                        "raw_answers": answers_map,
-                    },
-                )
-                if caption and caption != photo.ai_caption:
-                    Photo.objects.filter(id=photo.id).update(ai_caption=caption)
+                    answers_map = dict(cache_obj.raw_answers or {}) if is_fresh_version and cache_obj else {}
+                    answers_map[q_hash] = {
+                        "query": query[:256],
+                        "matches": matches,
+                        "answer": answer,
+                        "confidence": confidence,
+                    }
+                    # Cap raw_answers JSONB growth (FIFO eviction)
+                    while len(answers_map) > max_raw_answers:
+                        oldest_key = next(iter(answers_map))
+                        del answers_map[oldest_key]
+
+                    PhotoVLMCache.objects.update_or_create(
+                        photo_id=photo.id,
+                        defaults={
+                            "model_name": model_name,
+                            "model_version": model_version,
+                            "caption": caption,
+                            "caption_embedding": cap_embedding,
+                            "raw_answers": answers_map,
+                        },
+                    )
+                    if caption and caption != photo.ai_caption:
+                        Photo.objects.filter(id=photo.id).update(ai_caption=caption)
 
             vlm_details[pid] = {
                 "matches": matches,

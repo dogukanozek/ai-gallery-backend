@@ -656,6 +656,7 @@ class TwoPhaseHybridSearchTests(TestCase):
         self.assertEqual(fused[0][0], "both")
         self.assertEqual(set(fused[0][2]), {"visual_vec", "ocr_fts"})
 
+    @override_settings(AI_ENABLE_SEMANTIC=True)
     def test_hybrid_search_api_rrf_and_conditional_vlm_dispatch(self):
         from apps.ai_pipeline.models import PhotoVLMCache
 

@@ -2,12 +2,13 @@ services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: ai_gallery_postgres
+    restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
       POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
     ports:
-      - "${POSTGRES_HOST_PORT:-5433}:5432"
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -19,8 +20,9 @@ services:
   redis:
     image: redis:7-alpine
     container_name: ai_gallery_redis
+    restart: unless-stopped
     ports:
-      - "${REDIS_HOST_PORT:-6379}:6379"
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -29,12 +31,37 @@ services:
       timeout: 5s
       retries: 10
 
+  migrate:
+    build: .
+    container_name: ai_gallery_migrate
+    command: python manage.py migrate --noinput
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      STORAGE_ROOT: ${STORAGE_ROOT:-/app/storage}
+    volumes:
+      - .:/app
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   backend:
     build: .
     container_name: ai_gallery_backend
+    restart: unless-stopped
     command: >
-      sh -c "python manage.py migrate &&
-             python manage.py scan_library --enqueue &&
+      sh -c "python manage.py scan_library --enqueue &&
              python manage.py runserver 0.0.0.0:8000"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
@@ -52,12 +79,21 @@ services:
     volumes:
       - .:/app
       - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
+      - ai_models_cache:/root/.cache
     ports:
-      - "${BACKEND_HOST_PORT:-8000}:8000"
+      - "${HOST_BIND_ADDR:-127.0.0.1}:${BACKEND_HOST_PORT:-8000}:8000"
     env_file:
       - path: .env
         required: false
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -66,6 +102,7 @@ services:
   worker_ingest:
     build: .
     container_name: ai_gallery_worker_ingest
+    restart: unless-stopped
     command: celery -A config worker -B -s /tmp/celerybeat-schedule -Q ingest_fast,celery --loglevel=info --concurrency=${CELERY_INGEST_CONCURRENCY:-2}
     environment:
       WORKER_ROLE: ingest
@@ -86,6 +123,8 @@ services:
       - path: .env
         required: false
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -94,11 +133,12 @@ services:
   worker_faces:
     build: .
     container_name: ai_gallery_worker_faces
+    restart: unless-stopped
     command: celery -A config worker -Q ai_faces,ai_inference --loglevel=info --concurrency=${CELERY_FACES_CONCURRENCY:-1}
     environment:
       WORKER_ROLE: faces
-      OMP_NUM_THREADS: ${AI_CPU_THREADS:-4}
-      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
       POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
@@ -112,10 +152,13 @@ services:
     volumes:
       - .:/app
       - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
+      - ai_models_cache:/root/.cache
     env_file:
       - path: .env
         required: false
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -124,11 +167,12 @@ services:
   worker_ocr:
     build: .
     container_name: ai_gallery_worker_ocr
+    restart: unless-stopped
     command: celery -A config worker -Q ai_ocr --loglevel=info --concurrency=${CELERY_OCR_CONCURRENCY:-1}
     environment:
       WORKER_ROLE: ocr
-      OMP_NUM_THREADS: ${AI_CPU_THREADS:-4}
-      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
       POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
@@ -142,10 +186,13 @@ services:
     volumes:
       - .:/app
       - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
+      - ai_models_cache:/root/.cache
     env_file:
       - path: .env
         required: false
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -154,12 +201,13 @@ services:
   worker_vlm:
     build: .
     container_name: ai_gallery_worker_vlm
+    restart: unless-stopped
     command: celery -A config worker -Q vlm_on_demand --loglevel=info --concurrency=1
     environment:
       WORKER_ROLE: vlm
       USE_TF: "0"
-      OMP_NUM_THREADS: ${AI_CPU_THREADS:-4}
-      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-4}
+      OMP_NUM_THREADS: ${AI_CPU_THREADS:-2}
+      OPENBLAS_NUM_THREADS: ${AI_CPU_THREADS:-2}
       POSTGRES_DB: ${POSTGRES_DB:-ai_gallery}
       POSTGRES_USER: ${POSTGRES_USER:-ai_gallery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_gallery_dev_password}
@@ -173,10 +221,13 @@ services:
     volumes:
       - .:/app
       - ${HOST_HOME:-${HOME:-${USERPROFILE:-./storage}}}:/host_home:ro
+      - ai_models_cache:/root/.cache
     env_file:
       - path: .env
         required: false
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -187,3 +238,5 @@ volumes:
     name: ai-gallery-backend_postgres_data
   redis_data:
     name: ai-gallery-backend_redis_data
+  ai_models_cache:
+    name: ai-gallery-backend_models_cache

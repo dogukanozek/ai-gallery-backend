@@ -55,6 +55,7 @@ from apps.gallery.serializers import (
     CheckHashesSerializer,
     PersonClusterBulkDeleteSerializer,
     PersonClusterMergeSerializer,
+    PersonClusterReclusterSerializer,
     PersonClusterSerializer,
     PhotoReprocessSerializer,
     PhotoSerializer,
@@ -938,10 +939,13 @@ class PersonClusterDetailView(APIView):
                 .first()
             )
             if existing_target is not None:
-                merged = merge_person_clusters(
-                    target_cluster_id=str(existing_target.id),
-                    source_cluster_ids=[str(cluster.id)],
-                )
+                try:
+                    merged = merge_person_clusters(
+                        target_cluster_id=str(existing_target.id),
+                        source_cluster_ids=[str(cluster.id)],
+                    )
+                except PersonCluster.DoesNotExist:
+                    raise Http404("PersonCluster no longer exists.")
                 updated = PersonCluster.objects.annotate(
                     face_count=Count("faces", distinct=True),
                     photo_count=Count("faces__photo", distinct=True),
@@ -1001,7 +1005,10 @@ class PersonClusterMergeView(APIView):
         source_ids = [str(s) for s in serializer.validated_data["source_cluster_ids"]]
 
         get_object_or_404(PersonCluster, id=target_id)
-        merged = merge_person_clusters(target_id, source_ids)
+        try:
+            merged = merge_person_clusters(target_id, source_ids)
+        except PersonCluster.DoesNotExist:
+            raise Http404("Target PersonCluster not found.")
         updated = PersonCluster.objects.annotate(
             face_count=Count("faces", distinct=True),
             photo_count=Count("faces__photo", distinct=True),
@@ -1010,52 +1017,88 @@ class PersonClusterMergeView(APIView):
 
 
 class FaceCropView(APIView):
-    """Serve a padded 180x180 WebP crop for a detected Face."""
+    """Serve a cached, padded 180x180 WebP crop for a detected Face."""
 
     def get(self, request, face_id):
-        face = get_object_or_404(Face.objects.select_related("photo"), id=face_id)
+        face = get_object_or_404(
+            Face.objects.select_related("photo").only(
+                "id",
+                "bbox",
+                "photo__id",
+                "photo__thumb_1080_path",
+                "photo__file_path",
+            ),
+            id=face_id,
+        )
         photo = face.photo
         storage = StorageService()
+
+        cache_rel = storage.get_face_crop_relative_path(str(face.id))
+        cache_path = storage.resolve_path(cache_rel)
+        if cache_path.is_file():
+            response = FileResponse(open(cache_path, "rb"), content_type="image/webp")
+            response["Cache-Control"] = "public, max-age=86400"
+            return response
 
         # Use the same image resolution that AI detection ran on (1080px thumb or original)
         source_path = None
         if photo.thumb_1080_path:
-            candidate = storage.resolve_path(photo.thumb_1080_path)
-            if candidate.exists():
-                source_path = candidate
+            try:
+                candidate = storage.resolve_path(photo.thumb_1080_path)
+                if candidate.is_file():
+                    source_path = candidate
+            except ValueError:
+                pass
         if source_path is None:
-            source_path = storage.resolve_path(photo.file_path)
+            try:
+                candidate = storage.resolve_path(photo.file_path)
+                if candidate.is_file():
+                    source_path = candidate
+            except ValueError:
+                pass
 
-        if not source_path.exists():
+        if source_path is None:
             raise Http404("Source photo for face crop not found.")
 
         bbox = face.bbox or {}
-        with Image.open(source_path) as img:
-            oriented = ImageOps.exif_transpose(img).convert("RGB")
-            w, h = oriented.size
-            x1 = float(bbox.get("x1", 0))
-            y1 = float(bbox.get("y1", 0))
-            x2 = float(bbox.get("x2", w))
-            y2 = float(bbox.get("y2", h))
+        try:
+            with Image.open(source_path) as img:
+                oriented = ImageOps.exif_transpose(img).convert("RGB")
+                w, h = oriented.size
+                x1 = float(bbox.get("x1", 0))
+                y1 = float(bbox.get("y1", 0))
+                x2 = float(bbox.get("x2", w))
+                y2 = float(bbox.get("y2", h))
 
-            bw = max(1.0, x2 - x1)
-            bh = max(1.0, y2 - y1)
-            pad_x = bw * 0.25
-            pad_y = bh * 0.25
+                bw = max(1.0, x2 - x1)
+                bh = max(1.0, y2 - y1)
+                pad_x = bw * 0.25
+                pad_y = bh * 0.25
 
-            crop_box = (
-                max(0, int(x1 - pad_x)),
-                max(0, int(y1 - pad_y)),
-                min(w, int(x2 + pad_x)),
-                min(h, int(y2 + pad_y)),
-            )
-            cropped = oriented.crop(crop_box)
-            cropped.thumbnail((180, 180), Image.Resampling.LANCZOS)
+                left = max(0, min(w - 1, int(x1 - pad_x)))
+                top = max(0, min(h - 1, int(y1 - pad_y)))
+                right = max(left + 1, min(w, int(x2 + pad_x)))
+                bottom = max(top + 1, min(h, int(y2 + pad_y)))
 
-            buf = io.BytesIO()
-            cropped.save(buf, format="WEBP", quality=82)
+                cropped = oriented.crop((left, top, right, bottom))
+                cropped.thumbnail((180, 180), Image.Resampling.LANCZOS)
 
-        response = HttpResponse(buf.getvalue(), content_type="image/webp")
+                buf = io.BytesIO()
+                cropped.save(buf, format="WEBP", quality=82)
+                crop_bytes = buf.getvalue()
+        except Exception as exc:
+            logger.warning("Failed generating face crop for %s: %s", face_id, exc)
+            raise Http404("Unable to generate face crop.")
+
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cache = cache_path.with_suffix(".tmp")
+            tmp_cache.write_bytes(crop_bytes)
+            tmp_cache.replace(cache_path)
+        except OSError as exc:
+            logger.debug("Could not cache face crop %s: %s", cache_path, exc)
+
+        response = HttpResponse(crop_bytes, content_type="image/webp")
         response["Cache-Control"] = "public, max-age=86400"
         return response
 
@@ -1515,25 +1558,41 @@ class GalleryAIStatusView(APIView):
 
 
 class PersonClusterReclusterView(APIView):
-    """Re-cluster faces at the configured or provided distance threshold."""
+    """Re-cluster faces at the configured or provided distance threshold under lock."""
 
     def post(self, request):
-        raw_threshold = request.data.get("threshold")
-        threshold = None
-        if raw_threshold is not None:
-            try:
-                threshold = max(0.2, min(0.9, float(raw_threshold)))
-            except (TypeError, ValueError):
-                return Response(
-                    {"detail": "Invalid threshold value."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        from apps.ai_pipeline.tasks import CLUSTER_LOCK_KEY
 
-        reset_all = bool(request.data.get("reset_all", False))
-        summary = recluster_all_faces(
-            distance_threshold=threshold,
-            reset_all=reset_all,
-        )
+        serializer = PersonClusterReclusterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        threshold = serializer.validated_data.get("threshold")
+        reset_all = serializer.validated_data.get("reset_all", False)
+
+        lock = None
+        try:
+            client = get_redis_client()
+            lock = client.lock(CLUSTER_LOCK_KEY, timeout=300, blocking_timeout=0)
+            if not lock.acquire(blocking=False):
+                return Response(
+                    {"detail": "Face clustering is already running. Please retry shortly."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+        except redis.RedisError as exc:
+            logger.warning("Redis lock unavailable for recluster endpoint: %s", exc)
+            lock = None
+
+        try:
+            summary = recluster_all_faces(
+                distance_threshold=threshold,
+                reset_all=reset_all,
+            )
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except redis.RedisError as exc:
+                    logger.warning("Failed releasing cluster lock after recluster: %s", exc)
+
         return Response(summary, status=status.HTTP_200_OK)
 
 

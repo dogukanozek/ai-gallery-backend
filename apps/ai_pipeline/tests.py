@@ -885,3 +885,99 @@ class TaskLockAndStatusSyncTests(TestCase):
         self.assertEqual(photo.ai_status, Photo.AIStatus.FAILED)
         self.assertEqual(photo.face_status, Photo.AIStatus.FAILED)
         self.assertEqual(photo.ocr_status, Photo.AIStatus.FAILED)
+
+
+class ClusteringSafetyTests(TestCase):
+    """Regression tests for centroid clustering, reprocess preservation, and serializer checks."""
+
+    def test_reconcile_photo_faces_preserves_cluster_and_cover_face(self):
+        from apps.ai_pipeline.interfaces import FaceDetectionResult
+        from apps.ai_pipeline.services import _reconcile_photo_faces
+
+        photo = Photo.objects.create(
+            original_filename="person.jpg",
+            file_path="originals/aa/person.jpg",
+            sha256="c1" * 32,
+        )
+        vec = [0.0] * 512
+        vec[0] = 1.0
+        cluster = PersonCluster.objects.create(name="Ali")
+        existing_face = Face.objects.create(
+            photo=photo,
+            cluster=cluster,
+            bbox={"x1": 10, "y1": 10, "x2": 110, "y2": 110},
+            embedding=vec,
+            confidence=0.9,
+        )
+        cluster.cover_face = existing_face
+        cluster.save(update_fields=["cover_face"])
+
+        _reconcile_photo_faces(
+            photo,
+            [
+                FaceDetectionResult(
+                    bbox={"x1": 12, "y1": 12, "x2": 112, "y2": 112},
+                    embedding=vec,
+                    confidence=0.95,
+                )
+            ],
+        )
+
+        self.assertEqual(Face.objects.filter(photo=photo).count(), 1)
+        refreshed_face = Face.objects.get(photo=photo)
+        self.assertEqual(refreshed_face.id, existing_face.id)
+        self.assertEqual(refreshed_face.cluster_id, cluster.id)
+        self.assertAlmostEqual(refreshed_face.confidence, 0.95)
+        cluster.refresh_from_db()
+        self.assertEqual(cluster.cover_face_id, existing_face.id)
+
+    def test_same_photo_faces_never_share_cluster(self):
+        from apps.ai_pipeline.clustering import assign_unclustered_faces
+
+        photo = Photo.objects.create(
+            original_filename="group.jpg",
+            file_path="originals/aa/group.jpg",
+            sha256="c2" * 32,
+        )
+        vec = [0.0] * 512
+        vec[0] = 1.0
+        f1 = Face.objects.create(photo=photo, bbox={}, embedding=vec, confidence=0.95)
+        f2 = Face.objects.create(photo=photo, bbox={}, embedding=vec, confidence=0.90)
+
+        assign_unclustered_faces(distance_threshold=0.58)
+        f1.refresh_from_db()
+        f2.refresh_from_db()
+        self.assertIsNotNone(f1.cluster_id)
+        self.assertIsNotNone(f2.cluster_id)
+        self.assertNotEqual(f1.cluster_id, f2.cluster_id)
+
+    def test_recluster_serializer_parses_string_false_and_validates_cover_face(self):
+        from apps.gallery.serializers import (
+            PersonClusterReclusterSerializer,
+            PersonClusterSerializer,
+        )
+
+        ser = PersonClusterReclusterSerializer(data={"reset_all": "false", "threshold": 0.5})
+        self.assertTrue(ser.is_valid())
+        self.assertFalse(ser.validated_data["reset_all"])
+
+        photo = Photo.objects.create(
+            original_filename="p.jpg",
+            file_path="originals/aa/p.jpg",
+            sha256="c3" * 32,
+        )
+        c1 = PersonCluster.objects.create(name="A")
+        c2 = PersonCluster.objects.create(name="B")
+        f_other = Face.objects.create(photo=photo, cluster=c2, bbox={}, confidence=0.9)
+
+        patch_ser = PersonClusterSerializer(
+            c1,
+            data={"name": "  Alice  ", "cover_face": str(f_other.id)},
+            partial=True,
+        )
+        self.assertFalse(patch_ser.is_valid())
+        self.assertIn("cover_face", patch_ser.errors)
+
+        ok_ser = PersonClusterSerializer(c1, data={"name": "  Alice  "}, partial=True)
+        self.assertTrue(ok_ser.is_valid())
+        self.assertEqual(ok_ser.validated_data["name"], "Alice")

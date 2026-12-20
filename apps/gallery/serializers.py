@@ -163,6 +163,7 @@ class AlbumCreateSerializer(serializers.ModelSerializer):
         child=serializers.UUIDField(),
         required=False,
         allow_empty=True,
+        max_length=500,
         write_only=True,
     )
 
@@ -172,14 +173,17 @@ class AlbumCreateSerializer(serializers.ModelSerializer):
         read_only_fields = ["id"]
 
     def create(self, validated_data):
+        from django.db import transaction
+
         photo_ids = validated_data.pop("photo_ids", [])
-        album = Album.objects.create(**validated_data)
-        if photo_ids:
-            photos = list(Photo.objects.filter(id__in=photo_ids))
-            album.photos.add(*photos)
-            if album.cover_photo_id is None and photos:
-                album.cover_photo = photos[0]
-                album.save(update_fields=["cover_photo"])
+        with transaction.atomic():
+            album = Album.objects.create(**validated_data)
+            if photo_ids:
+                photos = list(Photo.objects.filter(id__in=photo_ids).only("id"))
+                album.photos.add(*photos)
+                if album.cover_photo_id is None and photos:
+                    album.cover_photo = photos[0]
+                    album.save(update_fields=["cover_photo"])
         return album
 
 
@@ -232,10 +236,27 @@ class PersonClusterSerializer(serializers.ModelSerializer):
             "created_at",
         ]
 
+    def validate_name(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()
+
+    def validate_cover_face(self, value):
+        if value is not None and self.instance is not None and value.cluster_id != self.instance.id:
+            raise serializers.ValidationError("cover_face must belong to this PersonCluster.")
+        return value
+
     def get_cover_face_url(self, obj: PersonCluster) -> str | None:
         if obj.cover_face_id:
             return f"/api/gallery/faces/{obj.cover_face_id}/crop/"
         return None
+
+
+class PersonClusterReclusterSerializer(serializers.Serializer):
+    """Validates face reclustering parameters."""
+
+    threshold = serializers.FloatField(required=False, min_value=0.2, max_value=0.9)
+    reset_all = serializers.BooleanField(required=False, default=False)
 
 
 class PersonClusterMergeSerializer(serializers.Serializer):

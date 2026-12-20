@@ -26,10 +26,21 @@ class PersonCluster(models.Model):
         blank=True,
         related_name="cover_for_clusters",
     )
+    centroid = VectorField(dimensions=512, null=True, blank=True)
+    centroid_count = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
         ordering = ["-created_at", "-id"]
+        indexes = [
+            HnswIndex(
+                name="cluster_centroid_hnsw_idx",
+                fields=["centroid"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
+        ]
 
     def __str__(self) -> str:
         return self.name or f"Person {str(self.id)[:8]}"

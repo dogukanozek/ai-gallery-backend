@@ -546,6 +546,8 @@ def scan_local_library(
         "files_seen": 0,
         "added": 0,
         "updated": 0,
+        "retried": 0,
+        "semantic_queued": 0,
         "skipped": 0,
         "removed": 0,
         "errors": 0,
@@ -555,20 +557,37 @@ def scan_local_library(
 
     existing_local_rows = list(
         Photo.objects.filter(source_type=Photo.SourceType.LOCAL_SCAN).values(
-            "id", "file_path", "file_size", "source_mtime_ns", "sha256"
+            "id",
+            "file_path",
+            "file_size",
+            "source_mtime_ns",
+            "sha256",
+            "media_status",
+            "ai_status",
+            "thumb_300_path",
+            "thumb_1080_path",
         )
     )
-    known_by_path: dict[str, tuple[Any, int, int | None, str]] = {
-        row["file_path"]: (
-            row["id"],
-            row["file_size"],
-            row["source_mtime_ns"],
-            row["sha256"],
-        )
-        for row in existing_local_rows
+    known_by_path: dict[str, dict[str, Any]] = {
+        row["file_path"]: row for row in existing_local_rows
     }
+    semantic_enabled = bool(getattr(settings, "AI_ENABLE_SEMANTIC", True))
+    semantic_missing_ids: set[Any] = (
+        set(
+            Photo.objects.filter(
+                source_type=Photo.SourceType.LOCAL_SCAN,
+                media_status=Photo.MediaStatus.COMPLETED,
+                ai_status=Photo.AIStatus.COMPLETED,
+                semantic_embedding__isnull=True,
+            ).values_list("id", flat=True)
+        )
+        if semantic_enabled
+        else set()
+    )
     seen_paths: set[str] = set()
     reassigned_photo_ids: set[Any] = set()
+    retry_media_ids: list[str] = []
+    backfill_semantic_ids: list[str] = []
     pending_candidates: list[tuple[int, Path, os.stat_result, DiscoveredRoot]] = []
 
     shallow_max_depth = int(getattr(settings, "LIBRARY_SCAN_SHALLOW_MAX_DEPTH", 2))
@@ -594,13 +613,43 @@ def scan_local_library(
                 known = known_by_path.get(path_str)
                 if (
                     known is not None
-                    and known[1] == st.st_size
-                    and known[2] == st.st_mtime_ns
+                    and known["file_size"] == st.st_size
+                    and known["source_mtime_ns"] == st.st_mtime_ns
                 ):
+                    media_status = known["media_status"]
+                    missing_thumbs = (
+                        media_status == Photo.MediaStatus.COMPLETED
+                        and (not known["thumb_300_path"] or not known["thumb_1080_path"])
+                    )
+                    if media_status == Photo.MediaStatus.FAILED or missing_thumbs:
+                        retry_media_ids.append(str(known["id"]))
+                        state["retried"] += 1
+                        state["updated"] += 1
+                        continue
+                    if known["id"] in semantic_missing_ids:
+                        backfill_semantic_ids.append(str(known["id"]))
+                        state["semantic_queued"] += 1
+                        state["updated"] += 1
+                        continue
                     state["skipped"] += 1
                     continue
 
                 pending_candidates.append((st.st_mtime_ns, file_path, st, root))
+
+        if retry_media_ids:
+            Photo.objects.filter(id__in=retry_media_ids).update(
+                media_status=Photo.MediaStatus.PENDING,
+                media_error="",
+            )
+            if enqueue_processing:
+                for pid in retry_media_ids:
+                    process_uploaded_photo.delay(pid)
+
+        if backfill_semantic_ids and enqueue_processing:
+            from apps.ai_pipeline.tasks import backfill_semantic_for_photo
+
+            for pid in backfill_semantic_ids:
+                backfill_semantic_for_photo.delay(pid)
 
         # Prioritize newest photos first so recent memories appear & process first
         pending_candidates.sort(key=lambda item: item[0], reverse=True)
@@ -686,7 +735,8 @@ def scan_local_library(
         if should_prune and roots:
             active_root_paths = [r.path for r in roots if r.path.exists()]
             stale_ids = []
-            for path_str, (photo_id, _size, _mtime, _sha) in known_by_path.items():
+            for path_str, known_row in known_by_path.items():
+                photo_id = known_row["id"]
                 if path_str in seen_paths or photo_id in reassigned_photo_ids:
                     continue
                 candidate = Path(path_str)

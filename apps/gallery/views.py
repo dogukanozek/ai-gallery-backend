@@ -1186,6 +1186,20 @@ class PhotoHybridSearchView(APIView):
             )
 
         # Stage 3 & 4: Multi-channel retrieval + RRF fusion
+        semantic_warning = None
+        if not getattr(settings, "AI_ENABLE_SEMANTIC", True):
+            semantic_warning = (
+                "Semantic search is disabled (AI_ENABLE_SEMANTIC=False). "
+                "Enable it in .env and run `python manage.py backfill_semantic --enqueue`."
+            )
+            logger.warning("Hybrid search requested while AI_ENABLE_SEMANTIC=False (query=%r)", query)
+        elif not Photo.objects.filter(semantic_embedding__isnull=False).exists():
+            semantic_warning = (
+                "No semantic embeddings are indexed yet. "
+                "Run `python manage.py backfill_semantic --enqueue` after media processing completes."
+            )
+            logger.warning("Hybrid search requested with zero semantic embeddings (query=%r)", query)
+
         candidates, _ = run_hybrid_retrieval(
             qs,
             parsed,
@@ -1212,17 +1226,11 @@ class PhotoHybridSearchView(APIView):
         # Stage 5: Conditional Async On-Demand VLM (only for reasoning or explicit deep_vlm)
         vlm_enabled = getattr(settings, "VLM_ON_DEMAND_ENABLED", True)
         max_vlm = int(getattr(settings, "VLM_MAX_CANDIDATES", 8))
-        top_sim = max((c.visual_sim for c in candidates[:3]), default=0.0)
-        low_conf_threshold = float(getattr(settings, "VLM_CONFIDENCE_THRESHOLD", 0.11))
 
         should_run_vlm = (
             vlm_enabled
             and len(candidate_ids) > 0
-            and (
-                parsed.intent == INTENT_VLM_REASONING
-                or deep_vlm
-                or (deep_vlm and top_sim < low_conf_threshold)
-            )
+            and (parsed.intent == INTENT_VLM_REASONING or deep_vlm)
         )
 
         vlm_session_id = None
@@ -1245,18 +1253,19 @@ class PhotoHybridSearchView(APIView):
                 parsed.intent,
             )
 
-        return Response(
-            {
-                "query": query,
-                "intent": parsed.intent,
-                "parsed": parsed.to_metadata(),
-                "vlm_status": vlm_status,
-                "vlm_session_id": vlm_session_id,
-                "vlm_answer": None,
-                "results": serialized,
-            },
-            status=status.HTTP_200_OK,
-        )
+        payload = {
+            "query": query,
+            "intent": parsed.intent,
+            "parsed": parsed.to_metadata(),
+            "vlm_status": vlm_status,
+            "vlm_session_id": vlm_session_id,
+            "vlm_answer": None,
+            "results": serialized,
+        }
+        if semantic_warning:
+            payload["warning"] = semantic_warning
+
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class PhotoHybridSearchSessionView(APIView):
@@ -1430,10 +1439,15 @@ class GalleryAIStatusView(APIView):
                     ]
                 ),
             ),
+            media_failed=Count("id", filter=Q(media_status=Photo.MediaStatus.FAILED)),
             pending=Count("id", filter=Q(ai_status=Photo.AIStatus.PENDING)),
             processing=Count("id", filter=Q(ai_status=Photo.AIStatus.PROCESSING)),
             completed=Count("id", filter=Q(ai_status=Photo.AIStatus.COMPLETED)),
             failed=Count("id", filter=Q(ai_status=Photo.AIStatus.FAILED)),
+            semantic_missing=Count("id", filter=Q(semantic_embedding__isnull=True)),
+        )
+        counts["semantic_enabled"] = bool(
+            getattr(settings, "AI_ENABLE_SEMANTIC", True)
         )
         return Response(counts, status=status.HTTP_200_OK)
 

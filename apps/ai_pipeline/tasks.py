@@ -103,6 +103,42 @@ def run_ocr_for_photo(self, photo_id: str) -> dict:
         return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
 
 
+@shared_task(name="ai_pipeline.backfill_semantic_for_photo", bind=True, max_retries=1)
+def backfill_semantic_for_photo(self, photo_id: str) -> dict:
+    """Compute only semantic_embedding for an existing photo without re-running face detection."""
+    from apps.ai_pipeline.registry import get_semantic_embedder
+    from apps.ai_pipeline.services import _resolve_analysis_image_path
+    from apps.gallery.services.storage import StorageService
+
+    if not getattr(settings, "AI_ENABLE_SEMANTIC", True):
+        return {"photo_id": photo_id, "status": "disabled"}
+
+    try:
+        photo = Photo.objects.get(id=photo_id)
+    except Photo.DoesNotExist:
+        logger.warning("Photo %s disappeared before semantic backfill.", photo_id)
+        return {"photo_id": photo_id, "status": "missing"}
+
+    if photo.semantic_embedding is not None:
+        return {"photo_id": photo_id, "status": "already_indexed"}
+
+    storage = StorageService()
+    image_path = _resolve_analysis_image_path(photo, storage)
+    if not image_path.exists():
+        logger.warning("Image not found for semantic backfill of photo %s: %s", photo_id, image_path)
+        return {"photo_id": photo_id, "status": "file_missing"}
+
+    try:
+        result = get_semantic_embedder().embed_image(image_path)
+        if result.vector:
+            Photo.objects.filter(id=photo_id).update(semantic_embedding=result.vector)
+            return {"photo_id": photo_id, "status": "completed", "has_embedding": True}
+        return {"photo_id": photo_id, "status": "empty_vector", "has_embedding": False}
+    except Exception as exc:
+        logger.exception("Semantic backfill failed for photo %s: %s", photo_id, exc)
+        return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
+
+
 @shared_task(name="ai_pipeline.run_for_photo", bind=True, max_retries=1)
 def run_ai_pipeline_for_photo(self, photo_id: str) -> dict:
     """

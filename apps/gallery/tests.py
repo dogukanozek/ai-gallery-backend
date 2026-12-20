@@ -482,20 +482,39 @@ class Phase9OptimizationTests(TestCase):
             original_filename="p1.jpg",
             file_path="originals/aa/p1.jpg",
             sha256="e1" * 32,
+            media_status=Photo.MediaStatus.FAILED,
             ai_status=Photo.AIStatus.PENDING,
         )
         Photo.objects.create(
             original_filename="p2.jpg",
             file_path="originals/bb/p2.jpg",
             sha256="e2" * 32,
+            media_status=Photo.MediaStatus.COMPLETED,
             ai_status=Photo.AIStatus.COMPLETED,
         )
         resp = self.client.get("/api/gallery/ai-status/")
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         data = resp.json()
         self.assertEqual(data["total"], 2)
+        self.assertEqual(data["media_failed"], 1)
         self.assertEqual(data["pending"], 1)
         self.assertEqual(data["completed"], 1)
+        self.assertEqual(data["semantic_missing"], 2)
+        self.assertIn("semantic_enabled", data)
+
+    def test_webpsave_kwargs_fallback_for_old_libvips(self):
+        from apps.gallery.services import media as media_service
+
+        with patch.object(media_service, "_LIBVIPS_SUPPORTS_KEEP", False):
+            self.assertEqual(
+                media_service._webpsave_kwargs(82),
+                {"Q": 82, "strip": True},
+            )
+        with patch.object(media_service, "_LIBVIPS_SUPPORTS_KEEP", True):
+            kwargs = media_service._webpsave_kwargs(82)
+            self.assertEqual(kwargs["Q"], 82)
+            self.assertIn("keep", kwargs)
+            self.assertNotIn("strip", kwargs)
 
     def test_upload_mini_batch_handles_mixed_valid_duplicate_and_invalid(self):
         with override_settings(STORAGE_ROOT=Path(self.temp_dir.name)):
@@ -699,6 +718,71 @@ class CrossPlatformLibraryScannerTests(TestCase):
             )
         self.assertEqual(result4["removed"], 1)
         self.assertEqual(Photo.objects.filter(source_type=Photo.SourceType.LOCAL_SCAN).count(), 0)
+
+    def test_scan_local_library_retries_failed_media_and_queues_semantic_backfill(self):
+        pictures = self.host_home / "Pictures"
+        pictures.mkdir()
+
+        img_a = _create_test_image_bytes(size=(800, 600))
+        img_b = _create_test_image_bytes(size=(900, 600))
+        path_a = pictures / "failed.jpg"
+        path_b = pictures / "needs_semantic.jpg"
+        path_a.write_bytes(img_a)
+        path_b.write_bytes(img_b)
+        st_a = path_a.stat()
+        st_b = path_b.stat()
+
+        photo_a = Photo.objects.create(
+            source_type=Photo.SourceType.LOCAL_SCAN,
+            original_filename="failed.jpg",
+            relative_source_path="Pictures/failed.jpg",
+            file_path=str(path_a.resolve()),
+            sha256=hashlib.sha256(img_a).hexdigest(),
+            file_size=st_a.st_size,
+            source_mtime_ns=st_a.st_mtime_ns,
+            media_status=Photo.MediaStatus.FAILED,
+            media_error="old libvips error",
+            ai_status=Photo.AIStatus.PENDING,
+        )
+        photo_b = Photo.objects.create(
+            source_type=Photo.SourceType.LOCAL_SCAN,
+            original_filename="needs_semantic.jpg",
+            relative_source_path="Pictures/needs_semantic.jpg",
+            file_path=str(path_b.resolve()),
+            sha256=hashlib.sha256(img_b).hexdigest(),
+            file_size=st_b.st_size,
+            source_mtime_ns=st_b.st_mtime_ns,
+            media_status=Photo.MediaStatus.COMPLETED,
+            thumb_300_path="thumbs_300/bb/test.webp",
+            thumb_1080_path="thumbs_1080/bb/test.webp",
+            ai_status=Photo.AIStatus.COMPLETED,
+            semantic_embedding=None,
+        )
+
+        storage = StorageService(root=self.storage_root)
+        with override_settings(AI_ENABLE_SEMANTIC=True), patch(
+            "apps.gallery.tasks.process_uploaded_photo.delay"
+        ) as mock_media_delay, patch(
+            "apps.ai_pipeline.tasks.backfill_semantic_for_photo.delay"
+        ) as mock_semantic_delay, patch(
+            "apps.gallery.services.library_scanner._get_redis_client",
+            return_value=None,
+        ):
+            result = scan_local_library(
+                host_home=self.host_home,
+                extra_roots=[],
+                storage=storage,
+                min_file_bytes=100,
+            )
+
+        self.assertEqual(result["retried"], 1)
+        self.assertEqual(result["semantic_queued"], 1)
+        self.assertEqual(result["skipped"], 0)
+        mock_media_delay.assert_called_once_with(str(photo_a.id))
+        mock_semantic_delay.assert_called_once_with(str(photo_b.id))
+        photo_a.refresh_from_db()
+        self.assertEqual(photo_a.media_status, Photo.MediaStatus.PENDING)
+        self.assertEqual(photo_a.media_error, "")
 
     def test_library_scan_endpoints_and_management_command(self):
         (self.host_home / "Pictures").mkdir()

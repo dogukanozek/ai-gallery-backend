@@ -236,6 +236,7 @@ CELERY_TASK_ROUTES = {
     "ai_pipeline.cluster_faces": {"queue": "ai_faces"},
     "ai_pipeline.run_ocr_for_photo": {"queue": "ai_ocr"},
     "ai_pipeline.run_for_photo": {"queue": "ai_inference"},
+    "ai_pipeline.backfill_semantic_for_photo": {"queue": "ai_inference"},
     "ai_pipeline.run_vlm_on_demand": {"queue": "vlm_on_demand"},
     "ai_pipeline.persist_vlm_cache": {"queue": "vlm_on_demand"},
 }

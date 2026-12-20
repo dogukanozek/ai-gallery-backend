@@ -23,20 +23,26 @@ def _resolve_analysis_image_path(photo: Photo, storage: StorageService):
     return storage.resolve_path(photo.file_path)
 
 
+def _face_group_enabled() -> bool:
+    return bool(
+        getattr(settings, "AI_ENABLE_FACES", True)
+        or getattr(settings, "AI_ENABLE_SEMANTIC", True)
+        or getattr(settings, "AI_ENABLE_CAPTION", False)
+    )
+
+
 def _sync_aggregate_ai_status(photo: Photo) -> None:
-    """Compute overall ai_status from face_status and ocr_status."""
-    face_done = (
-        photo.face_status == Photo.AIStatus.COMPLETED
-        or not getattr(settings, "AI_ENABLE_FACES", True)
-    )
-    ocr_done = (
-        photo.ocr_status == Photo.AIStatus.COMPLETED
-        or not getattr(settings, "AI_ENABLE_OCR", True)
-    )
-    if (
-        photo.face_status == Photo.AIStatus.FAILED
-        or photo.ocr_status == Photo.AIStatus.FAILED
-    ):
+    """Compute overall ai_status from enabled face/semantic/caption and OCR stages."""
+    face_group_enabled = _face_group_enabled()
+    ocr_enabled = bool(getattr(settings, "AI_ENABLE_OCR", True))
+
+    face_failed = face_group_enabled and photo.face_status == Photo.AIStatus.FAILED
+    ocr_failed = ocr_enabled and photo.ocr_status == Photo.AIStatus.FAILED
+
+    face_done = (not face_group_enabled) or photo.face_status == Photo.AIStatus.COMPLETED
+    ocr_done = (not ocr_enabled) or photo.ocr_status == Photo.AIStatus.COMPLETED
+
+    if face_failed or ocr_failed:
         photo.ai_status = Photo.AIStatus.FAILED
     elif face_done and ocr_done:
         photo.ai_status = Photo.AIStatus.COMPLETED
@@ -50,7 +56,7 @@ def process_photo_ocr(
 ) -> dict[str, Any]:
     """Run only the OCR stage for a Photo."""
     storage = storage or StorageService()
-    photo = Photo.objects.get(id=photo_id)
+    photo = Photo.objects.only("id", "thumb_1080_path", "file_path").get(id=photo_id)
     image_path = _resolve_analysis_image_path(photo, storage)
     if not image_path.exists():
         raise FileNotFoundError(f"Source image not found for photo {photo_id}")
@@ -92,7 +98,7 @@ def process_photo_faces_and_semantic(
 ) -> dict[str, Any]:
     """Run face detection and optional semantic embedding for a Photo."""
     storage = storage or StorageService()
-    photo = Photo.objects.get(id=photo_id)
+    photo = Photo.objects.only("id", "thumb_1080_path", "file_path").get(id=photo_id)
     image_path = _resolve_analysis_image_path(photo, storage)
     if not image_path.exists():
         raise FileNotFoundError(f"Source image not found for photo {photo_id}")
@@ -104,7 +110,7 @@ def process_photo_faces_and_semantic(
     )
     embedding_result = (
         get_semantic_embedder().embed_image(image_path)
-        if getattr(settings, "AI_ENABLE_SEMANTIC", False)
+        if getattr(settings, "AI_ENABLE_SEMANTIC", True)
         else None
     )
     caption_result = (

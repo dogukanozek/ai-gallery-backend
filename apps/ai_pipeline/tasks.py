@@ -6,14 +6,28 @@ from django.conf import settings
 from django.db import transaction
 
 from apps.ai_pipeline.clustering import assign_unclustered_faces
+from apps.ai_pipeline.models import Face
 from apps.ai_pipeline.services import (
-    process_photo_ai,
+    _sync_aggregate_ai_status,
     process_photo_faces_and_semantic,
     process_photo_ocr,
 )
 from apps.gallery.models import Photo
+from config.redis_client import get_redis_client
 
 logger = logging.getLogger(__name__)
+
+CLUSTER_LOCK_KEY = "ai_pipeline:cluster_faces_lock"
+CLUSTER_SCHEDULED_KEY = "ai_pipeline:cluster_faces_scheduled"
+
+
+def _append_stage_error(existing: str, stage: str, error: str) -> str:
+    entry = f"{stage}: {error}"
+    if not existing:
+        return entry
+    if entry in existing:
+        return existing
+    return f"{existing}; {entry}"
 
 
 @shared_task(name="ai_pipeline.ping")
@@ -25,42 +39,78 @@ def ping_worker() -> str:
 @shared_task(name="ai_pipeline.cluster_faces")
 def cluster_faces_task() -> dict[str, int]:
     """Group newly detected unclustered faces into PersonCluster records."""
+    lock = None
+    client = None
     try:
-        client = redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=2)
-        lock = client.lock("ai_pipeline:cluster_faces_lock", timeout=120, blocking_timeout=0)
-        if not lock.acquire(blocking=False):
-            return {"total_processed": 0, "assigned_existing": 0, "created_clusters": 0, "skipped": 1}
+        client = get_redis_client()
+        lock = client.lock(CLUSTER_LOCK_KEY, timeout=300, blocking_timeout=0)
+        acquired = lock.acquire(blocking=False)
+    except redis.RedisError as exc:
+        logger.warning("Redis lock unavailable for cluster_faces_task: %s", exc)
+        return {
+            "total_processed": 0,
+            "assigned_existing": 0,
+            "created_clusters": 0,
+            "skipped": 1,
+        }
+
+    if not acquired:
+        # Re-schedule so faces that triggered this run are not stranded
+        _schedule_debounced_clustering(countdown=10)
+        return {
+            "total_processed": 0,
+            "assigned_existing": 0,
+            "created_clusters": 0,
+            "skipped": 1,
+        }
+
+    try:
+        # Clear scheduled flag before snapshotting unclustered faces so arrivals during
+        # execution can schedule a follow-up run cleanly.
         try:
-            return assign_unclustered_faces()
-        finally:
-            try:
-                lock.release()
-            except Exception:
-                pass
-    except Exception:
-        return assign_unclustered_faces()
+            client.delete(CLUSTER_SCHEDULED_KEY)
+        except redis.RedisError as exc:
+            logger.debug("Failed deleting cluster scheduled key: %s", exc)
+
+        summary = assign_unclustered_faces()
+
+        if Face.objects.filter(cluster__isnull=True, embedding__isnull=False).exists():
+            _schedule_debounced_clustering(countdown=10)
+        return summary
+    finally:
+        try:
+            lock.release()
+        except redis.RedisError as exc:
+            logger.warning("Failed releasing cluster_faces lock: %s", exc)
 
 
-def _schedule_debounced_clustering() -> None:
+def _schedule_debounced_clustering(countdown: int = 10) -> None:
     """
     Queue face clustering at most once per cooldown window during bulk imports
     so individual photos do not flood the ai_faces queue with duplicate jobs.
     """
     try:
-        client = redis.from_url(settings.CELERY_BROKER_URL, socket_connect_timeout=1)
-        if client.set("ai_pipeline:cluster_faces_scheduled", "1", nx=True, ex=15):
-            cluster_faces_task.apply_async(countdown=10)
-    except Exception:
-        cluster_faces_task.delay()
+        client = get_redis_client()
+        if client.set(CLUSTER_SCHEDULED_KEY, "1", nx=True, ex=max(5, countdown)):
+            cluster_faces_task.apply_async(countdown=countdown)
+    except redis.RedisError as exc:
+        logger.warning("Redis debounce unavailable for clustering, queuing directly: %s", exc)
+        cluster_faces_task.apply_async(countdown=countdown)
 
 
-@shared_task(name="ai_pipeline.run_faces_for_photo", bind=True, max_retries=1)
-def run_faces_for_photo(self, photo_id: str) -> dict:
+@shared_task(name="ai_pipeline.run_faces_for_photo")
+def run_faces_for_photo(photo_id: str) -> dict:
     """Run fast face detection (+ optional semantic embedding) on the ai_faces queue."""
-    Photo.objects.filter(id=photo_id).update(
-        face_status=Photo.AIStatus.PROCESSING,
-        ai_status=Photo.AIStatus.PROCESSING,
-    )
+    with transaction.atomic():
+        locked = Photo.objects.select_for_update().filter(id=photo_id).first()
+        if locked is None:
+            logger.warning("Photo %s disappeared before face analysis.", photo_id)
+            return {"photo_id": photo_id, "status": "missing"}
+        locked.face_status = Photo.AIStatus.PROCESSING
+        if locked.ai_status != Photo.AIStatus.FAILED:
+            locked.ai_status = Photo.AIStatus.PROCESSING
+        locked.save(update_fields=["face_status", "ai_status"])
+
     try:
         result = process_photo_faces_and_semantic(photo_id)
     except Photo.DoesNotExist:
@@ -69,11 +119,12 @@ def run_faces_for_photo(self, photo_id: str) -> dict:
     except Exception as exc:
         logger.exception("Face analysis failed for photo %s: %s", photo_id, exc)
         with transaction.atomic():
-            Photo.objects.filter(id=photo_id).update(
-                face_status=Photo.AIStatus.FAILED,
-                ai_status=Photo.AIStatus.FAILED,
-                ai_error=str(exc),
-            )
+            locked = Photo.objects.select_for_update().filter(id=photo_id).first()
+            if locked is not None:
+                locked.face_status = Photo.AIStatus.FAILED
+                locked.ai_error = _append_stage_error(locked.ai_error, "faces", str(exc))
+                _sync_aggregate_ai_status(locked)
+                locked.save(update_fields=["face_status", "ai_status", "ai_error"])
         return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
 
     if result.get("faces_detected", 0) > 0:
@@ -82,12 +133,19 @@ def run_faces_for_photo(self, photo_id: str) -> dict:
     return result
 
 
-@shared_task(name="ai_pipeline.run_ocr_for_photo", bind=True, max_retries=1)
-def run_ocr_for_photo(self, photo_id: str) -> dict:
+@shared_task(name="ai_pipeline.run_ocr_for_photo")
+def run_ocr_for_photo(photo_id: str) -> dict:
     """Run OCR text extraction independently on the ai_ocr queue."""
-    Photo.objects.filter(id=photo_id).update(
-        ocr_status=Photo.AIStatus.PROCESSING,
-    )
+    with transaction.atomic():
+        locked = Photo.objects.select_for_update().filter(id=photo_id).first()
+        if locked is None:
+            logger.warning("Photo %s disappeared before OCR analysis.", photo_id)
+            return {"photo_id": photo_id, "status": "missing"}
+        locked.ocr_status = Photo.AIStatus.PROCESSING
+        if locked.ai_status != Photo.AIStatus.FAILED:
+            locked.ai_status = Photo.AIStatus.PROCESSING
+        locked.save(update_fields=["ocr_status", "ai_status"])
+
     try:
         return process_photo_ocr(photo_id)
     except Photo.DoesNotExist:
@@ -95,16 +153,18 @@ def run_ocr_for_photo(self, photo_id: str) -> dict:
         return {"photo_id": photo_id, "status": "missing"}
     except Exception as exc:
         logger.exception("OCR analysis failed for photo %s: %s", photo_id, exc)
-        Photo.objects.filter(id=photo_id).update(
-            ocr_status=Photo.AIStatus.FAILED,
-            ai_status=Photo.AIStatus.FAILED,
-            ai_error=str(exc),
-        )
+        with transaction.atomic():
+            locked = Photo.objects.select_for_update().filter(id=photo_id).first()
+            if locked is not None:
+                locked.ocr_status = Photo.AIStatus.FAILED
+                locked.ai_error = _append_stage_error(locked.ai_error, "ocr", str(exc))
+                _sync_aggregate_ai_status(locked)
+                locked.save(update_fields=["ocr_status", "ai_status", "ai_error"])
         return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
 
 
-@shared_task(name="ai_pipeline.backfill_semantic_for_photo", bind=True, max_retries=1)
-def backfill_semantic_for_photo(self, photo_id: str) -> dict:
+@shared_task(name="ai_pipeline.backfill_semantic_for_photo")
+def backfill_semantic_for_photo(photo_id: str) -> dict:
     """Compute only semantic_embedding for an existing photo without re-running face detection."""
     from apps.ai_pipeline.registry import get_semantic_embedder
     from apps.ai_pipeline.services import _resolve_analysis_image_path
@@ -139,37 +199,39 @@ def backfill_semantic_for_photo(self, photo_id: str) -> dict:
         return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
 
 
-@shared_task(name="ai_pipeline.run_for_photo", bind=True, max_retries=1)
-def run_ai_pipeline_for_photo(self, photo_id: str) -> dict:
+@shared_task(name="ai_pipeline.run_for_photo")
+def run_ai_pipeline_for_photo(photo_id: str) -> dict:
     """
     Run all enabled pluggable AI analyzers (OCR, face detection, semantic embedding)
-    for a photo in a single task.
+    for a photo in a single task, isolating per-stage failures.
     """
-    Photo.objects.filter(id=photo_id).update(
-        face_status=Photo.AIStatus.PROCESSING,
-        ocr_status=Photo.AIStatus.PROCESSING,
-        ai_status=Photo.AIStatus.PROCESSING,
-        ai_error="",
-    )
-    try:
-        result = process_photo_ai(photo_id)
-    except Photo.DoesNotExist:
+    if not Photo.objects.filter(id=photo_id).exists():
         logger.warning("Photo %s disappeared before AI pipeline execution.", photo_id)
         return {"photo_id": photo_id, "status": "missing"}
-    except Exception as exc:
-        logger.exception("AI pipeline failed for photo %s: %s", photo_id, exc)
-        Photo.objects.filter(id=photo_id).update(
-            face_status=Photo.AIStatus.FAILED,
-            ocr_status=Photo.AIStatus.FAILED,
-            ai_status=Photo.AIStatus.FAILED,
-            ai_error=str(exc),
-        )
-        return {"photo_id": photo_id, "status": "failed", "error": str(exc)}
 
-    if result.get("faces_detected", 0) > 0:
-        cluster_faces_task.delay()
+    ocr_result = run_ocr_for_photo(photo_id)
+    face_result = run_faces_for_photo(photo_id)
 
-    return result
+    if ocr_result.get("status") == "failed" or face_result.get("status") == "failed":
+        return {
+            "photo_id": str(photo_id),
+            "status": "failed",
+            "error": "; ".join(
+                err
+                for err in (ocr_result.get("error"), face_result.get("error"))
+                if err
+            ),
+            "has_text": bool(ocr_result.get("has_text", False)),
+            "faces_detected": int(face_result.get("faces_detected", 0)),
+            "has_embedding": bool(face_result.get("has_embedding", False)),
+        }
+
+    return {
+        "photo_id": str(photo_id),
+        "has_text": bool(ocr_result.get("has_text", False)),
+        "faces_detected": int(face_result.get("faces_detected", 0)),
+        "has_embedding": bool(face_result.get("has_embedding", False)),
+    }
 
 
 @shared_task(name="ai_pipeline.run_vlm_on_demand", bind=True, max_retries=0)

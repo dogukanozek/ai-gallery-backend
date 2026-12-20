@@ -793,3 +793,95 @@ class TwoPhaseHybridSearchTests(TestCase):
             self.assertEqual(session["photo_ids"][0], str(p_hit.id))
             self.assertEqual(session["summary_answer"], "Yes, red mug found.")
             self.assertTrue(PhotoVLMCache.objects.filter(photo=p_hit, model_version="test-v1").exists())
+
+
+class TaskLockAndStatusSyncTests(TestCase):
+    """Regression tests for Redis lock error isolation and AI status synchronization."""
+
+    def test_scan_local_library_task_does_not_rerun_unlocked_on_scan_error(self):
+        from unittest.mock import MagicMock
+        from apps.gallery.tasks import scan_local_library_task
+
+        fake_lock = MagicMock()
+        fake_lock.acquire.return_value = True
+        fake_client = MagicMock()
+        fake_client.lock.return_value = fake_lock
+
+        with (
+            patch("apps.gallery.tasks.get_redis_client", return_value=fake_client),
+            patch("apps.gallery.tasks.scan_local_library", side_effect=RuntimeError("db boom")) as mock_scan,
+        ):
+            with self.assertRaises(RuntimeError):
+                scan_local_library_task(force=True)
+
+        self.assertEqual(mock_scan.call_count, 1)
+        fake_lock.release.assert_called_once()
+
+    def test_cluster_faces_task_does_not_rerun_unlocked_on_db_error(self):
+        from unittest.mock import MagicMock
+        from apps.ai_pipeline.tasks import cluster_faces_task
+
+        fake_lock = MagicMock()
+        fake_lock.acquire.return_value = True
+        fake_client = MagicMock()
+        fake_client.lock.return_value = fake_lock
+
+        with (
+            patch("apps.ai_pipeline.tasks.get_redis_client", return_value=fake_client),
+            patch("apps.ai_pipeline.tasks.assign_unclustered_faces", side_effect=RuntimeError("db boom")) as mock_cluster,
+        ):
+            with self.assertRaises(RuntimeError):
+                cluster_faces_task()
+
+        self.assertEqual(mock_cluster.call_count, 1)
+        fake_lock.release.assert_called_once()
+
+    def test_sync_aggregate_ai_status_respects_semantic_only_and_disabled_stages(self):
+        from apps.ai_pipeline.services import _sync_aggregate_ai_status
+
+        photo = Photo(
+            original_filename="sem.jpg",
+            file_path="originals/aa/sem.jpg",
+            sha256="s1" * 32,
+            face_status=Photo.AIStatus.PENDING,
+            ocr_status=Photo.AIStatus.COMPLETED,
+            ai_status=Photo.AIStatus.PROCESSING,
+        )
+        with override_settings(
+            AI_ENABLE_FACES=False,
+            AI_ENABLE_SEMANTIC=True,
+            AI_ENABLE_CAPTION=False,
+            AI_ENABLE_OCR=True,
+        ):
+            _sync_aggregate_ai_status(photo)
+            self.assertEqual(photo.ai_status, Photo.AIStatus.PROCESSING)
+
+            photo.face_status = Photo.AIStatus.COMPLETED
+            _sync_aggregate_ai_status(photo)
+            self.assertEqual(photo.ai_status, Photo.AIStatus.COMPLETED)
+
+            # Disabled failed OCR stage must not lock ai_status in FAILED
+            photo.ocr_status = Photo.AIStatus.FAILED
+            with override_settings(AI_ENABLE_OCR=False):
+                _sync_aggregate_ai_status(photo)
+                self.assertEqual(photo.ai_status, Photo.AIStatus.COMPLETED)
+
+    def test_process_uploaded_photo_marks_ai_failed_on_media_error(self):
+        from apps.gallery.tasks import process_uploaded_photo
+
+        photo = Photo.objects.create(
+            original_filename="bad.jpg",
+            file_path="originals/aa/bad.jpg",
+            sha256="b9" * 32,
+            media_status=Photo.MediaStatus.PENDING,
+            ai_status=Photo.AIStatus.PENDING,
+        )
+        with patch("apps.gallery.tasks.process_photo_media", side_effect=ValueError("corrupt")):
+            with self.assertRaises(ValueError):
+                process_uploaded_photo(str(photo.id))
+
+        photo.refresh_from_db()
+        self.assertEqual(photo.media_status, Photo.MediaStatus.FAILED)
+        self.assertEqual(photo.ai_status, Photo.AIStatus.FAILED)
+        self.assertEqual(photo.face_status, Photo.AIStatus.FAILED)
+        self.assertEqual(photo.ocr_status, Photo.AIStatus.FAILED)

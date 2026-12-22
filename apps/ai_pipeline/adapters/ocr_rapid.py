@@ -151,7 +151,7 @@ class RapidOCRAnalyzer(BaseOCRAnalyzer):
                         inter_op_num_threads=1,
                         det_limit_side_len=int(getattr(settings, "OCR_DET_LIMIT_SIDE_LEN", 640)),
                         det_limit_type="max",
-                        rec_batch_num=6,
+                        rec_batch_num=max(1, int(getattr(settings, "OCR_REC_BATCH_NUM", 1))),
                     )
         return self._engine
 

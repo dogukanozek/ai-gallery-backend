@@ -147,6 +147,7 @@ VLM_MAX_CANDIDATES = int(os.getenv("VLM_MAX_CANDIDATES", "8"))
 SEARCH_SESSION_TTL_SECONDS = int(os.getenv("SEARCH_SESSION_TTL_SECONDS", "300"))
 RRF_K = int(os.getenv("RRF_K", "60"))
 OCR_DET_LIMIT_SIDE_LEN = int(os.getenv("OCR_DET_LIMIT_SIDE_LEN", "640"))
+OCR_REC_BATCH_NUM = max(1, int(os.getenv("OCR_REC_BATCH_NUM", "1")))
 
 AI_FACE_ADAPTER = os.getenv(
     "AI_FACE_ADAPTER",

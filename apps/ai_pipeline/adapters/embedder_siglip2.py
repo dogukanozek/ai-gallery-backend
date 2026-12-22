@@ -139,8 +139,9 @@ class SigLIP2ONNXAdapter(BaseSemanticEmbedder):
         return self._tokenizer
 
     def _preprocess_image(self, image_path: Path) -> np.ndarray:
+        is_thumb = "thumbs_" in image_path.parts
         with Image.open(image_path) as img:
-            rgb = ImageOps.exif_transpose(img).convert("RGB")
+            rgb = (img if is_thumb else ImageOps.exif_transpose(img)).convert("RGB")
             resized = rgb.resize(
                 (self.IMAGE_SIZE, self.IMAGE_SIZE),
                 Image.Resampling.BILINEAR,

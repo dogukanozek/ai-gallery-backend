@@ -43,23 +43,24 @@ class InsightFaceAnalyzer(BaseFaceAnalyzer):
 
                     Path(self.model_root).mkdir(parents=True, exist_ok=True)
                     sess_opts = ort.SessionOptions()
-                    sess_opts.intra_op_num_threads = max(1, self.cpu_threads)
+                    sess_opts.intra_op_num_threads = min(2, max(1, self.cpu_threads))
                     sess_opts.inter_op_num_threads = 1
+                    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                     app = FaceAnalysis(
                         name=self.model_name,
                         root=self.model_root,
                         allowed_modules=["detection", "recognition"],
-                        providers=[
-                            ("CPUExecutionProvider", {"intra_op_num_threads": str(max(1, self.cpu_threads))})
-                        ],
+                        providers=["CPUExecutionProvider"],
+                        sess_options=sess_opts,
                     )
                     app.prepare(ctx_id=-1, det_size=(self.det_size, self.det_size))
                     self._app = app
         return self._app
 
     def detect_and_embed(self, image_path: Path) -> list[FaceDetectionResult]:
+        is_thumb = "thumbs_" in image_path.parts
         with Image.open(image_path) as img:
-            oriented = ImageOps.exif_transpose(img).convert("RGB")
+            oriented = (img if is_thumb else ImageOps.exif_transpose(img)).convert("RGB")
             bgr_array = np.ascontiguousarray(np.asarray(oriented)[:, :, ::-1])
             oriented.close()
 

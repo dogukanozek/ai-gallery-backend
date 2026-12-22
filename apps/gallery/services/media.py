@@ -14,6 +14,7 @@ logging.getLogger("pyvips").setLevel(logging.WARNING)
 from apps.gallery.services.exif import (
     extract_raw_preview_bytes,
     read_exif_metadata,
+    resolve_photo_taken_at,
 )
 from apps.gallery.services.storage import RAW_IMAGE_EXTENSIONS, StorageService
 
@@ -177,6 +178,11 @@ def process_photo_media(photo_id: str, storage: StorageService | None = None) ->
     webp_quality = settings.THUMB_WEBP_QUALITY
 
     exif_data, taken_at = read_exif_metadata(original_path)
+    taken_at = resolve_photo_taken_at(
+        taken_at,
+        filename=photo.original_filename,
+        source_mtime_ns=photo.source_mtime_ns,
+    )
 
     thumb_300_rel = storage.get_thumb_relative_path(photo.sha256, small_size)
     thumb_1080_rel = storage.get_thumb_relative_path(photo.sha256, large_size)

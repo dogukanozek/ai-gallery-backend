@@ -18,6 +18,7 @@ EXIF_DATE_KEYS = (
     "DateTimeDigitized",
     "ModifyDate",
     "DateTime",
+    "CreationTime",
 )
 EXIF_OFFSET_KEYS = {
     "DateTimeOriginal": "OffsetTimeOriginal",
@@ -39,6 +40,53 @@ _EXIF_DT_RE = re.compile(
     r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$"
 )
 _OFFSET_RE = re.compile(r"^(?P<sign>[+-])(?P<hours>\d{2}):?(?P<minutes>\d{2})$")
+_LOCALIZED_CTIME_RE = re.compile(
+    r"^(?:[^\W\d_]+\.?\s+)?(?P<day>\d{1,2})\s+(?P<month>[^\W\d_]+)\.?\s+"
+    r"(?P<year>\d{4})\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?"
+    r"(?:\s+(?P<tz>Z|[+-]\d{2}:?\d{2}))?$"
+)
+_MONTH_NAME_MAP = {
+    # English
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+    # Turkish
+    "oca": 1, "ocak": 1,
+    "şub": 2, "sub": 2, "şubat": 2, "subat": 2,
+    "mart": 3,
+    "nis": 4, "nisan": 4,
+    "mayıs": 5, "mayis": 5,
+    "haz": 6, "haziran": 6,
+    "tem": 7, "temmuz": 7,
+    "ağu": 8, "agu": 8, "ağustos": 8, "agustos": 8,
+    "eyl": 9, "eylül": 9, "eylul": 9,
+    "eki": 10, "ekim": 10,
+    "kas": 11, "kasım": 11, "kasim": 11,
+    "ara": 12, "aralık": 12, "aralik": 12,
+}
+# Matches: "Screenshot from 2025-12-25 17-34-45", "WhatsApp Image 2025-04-25 at 6.47.49 PM",
+# "2025-12-25_17.34.45", etc.
+_FILENAME_ISO_DT_RE = re.compile(
+    r"(?<!\d)(?P<year>(?:199|20\d)\d)[-_](?P<month>0[1-9]|1[0-2])[-_](?P<day>0[1-9]|[12]\d|3[01])"
+    r"(?:[\s_T-]+(?:at[\s_]+)?"
+    r"(?P<hour>\d{1,2})[-:.](?P<minute>[0-5]\d)(?:[-:.](?P<second>[0-5]\d))?"
+    r"(?:[\s_]*(?P<ampm>[AP]M))?)?(?!\d)",
+    re.IGNORECASE,
+)
+# Matches: "IMG_20250425_143022", "PXL_20250425_143022123", "20250425_143022"
+_FILENAME_COMPACT_DT_RE = re.compile(
+    r"(?<!\d)(?P<year>(?:199|20\d)\d)(?P<month>0[1-9]|1[0-2])(?P<day>0[1-9]|[12]\d|3[01])"
+    r"(?:[-_T](?P<hour>[01]\d|2[0-3])(?P<minute>[0-5]\d)(?P<second>[0-5]\d)?)?(?!\d)"
+)
 _MAX_EXIF_STRING_LEN = 2048
 _MAX_EXIF_LIST_LEN = 128
 
@@ -194,7 +242,93 @@ def _parse_taken_at(exif_dict: dict[str, Any]) -> datetime | None:
                 return aware.astimezone(dt_timezone.utc)
             except ValueError:
                 continue
+
+        loc_match = _LOCALIZED_CTIME_RE.match(cleaned)
+        if loc_match:
+            month = _MONTH_NAME_MAP.get(loc_match.group("month").lower())
+            if month:
+                try:
+                    dt = datetime(
+                        int(loc_match.group("year")),
+                        month,
+                        int(loc_match.group("day")),
+                        int(loc_match.group("hour")),
+                        int(loc_match.group("minute")),
+                        int(loc_match.group("second") or 0),
+                    )
+                    loc_tz = tz_info or _parse_tz_offset(loc_match.group("tz")) or dt_timezone.utc
+                    return timezone.make_aware(dt, loc_tz).astimezone(dt_timezone.utc)
+                except ValueError:
+                    continue
     return None
+
+
+def parse_date_from_filename(filename: str) -> datetime | None:
+    """Extract capture timestamp from common filename patterns (pure in-memory regex)."""
+    if not filename:
+        return None
+    for pattern in (_FILENAME_ISO_DT_RE, _FILENAME_COMPACT_DT_RE):
+        match = pattern.search(filename)
+        if not match:
+            continue
+        groups = match.groupdict()
+        year = int(groups["year"])
+        if not (1990 <= year <= 2100):
+            continue
+        month = int(groups["month"])
+        day = int(groups["day"])
+        hour = int(groups["hour"]) if groups.get("hour") is not None else 0
+        minute = int(groups["minute"]) if groups.get("minute") is not None else 0
+        second = int(groups["second"]) if groups.get("second") is not None else 0
+        ampm = (groups.get("ampm") or "").upper()
+        if ampm:
+            if not (1 <= hour <= 12):
+                continue
+            if ampm == "PM" and hour != 12:
+                hour += 12
+            elif ampm == "AM" and hour == 12:
+                hour = 0
+        elif hour > 23:
+            continue
+        try:
+            dt = datetime(year, month, day, hour, minute, second)
+            return timezone.make_aware(dt, dt_timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_date_from_mtime_ns(mtime_ns: int | None) -> datetime | None:
+    """Convert stored source file mtime_ns to UTC datetime without hitting disk."""
+    if not mtime_ns or mtime_ns <= 0:
+        return None
+    try:
+        dt = datetime.fromtimestamp(mtime_ns / 1_000_000_000, tz=dt_timezone.utc)
+        if 1990 <= dt.year <= 2100:
+            return dt
+    except (OverflowError, OSError, ValueError):
+        pass
+    return None
+
+
+def resolve_photo_taken_at(
+    exif_taken_at: datetime | None,
+    *,
+    filename: str = "",
+    source_mtime_ns: int | None = None,
+) -> datetime | None:
+    """
+    Zero-I/O fallback chain for photo timestamp resolution:
+    1. EXIF / PNG CreationTime (already parsed)
+    2. Date embedded in original filename
+    3. Stored source file modification time (source_mtime_ns)
+    """
+    if exif_taken_at is not None:
+        return exif_taken_at
+    from_name = parse_date_from_filename(filename)
+    if from_name is not None:
+        return from_name
+    return parse_date_from_mtime_ns(source_mtime_ns)
 
 
 def _extract_with_pillow_fallback(file_path: Path) -> tuple[dict[str, Any], datetime | None]:
